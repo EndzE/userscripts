@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube - Commenter Subscribers
 // @namespace    https://github.com/EndzE
-// @version      1.6.0
+// @version      1.6.1
 // @description  Displays the commenter's subscriber count next to their username on YouTube.
 // @author       EndzE
 // @license      MIT
@@ -1252,56 +1252,75 @@
     'YTD-MENU-RENDERER',
   ]);
 
-  // Single shared MutationObserver scoped strictly to the comments thread container.
-  const commentsObserver = new MutationObserver((mutations) => {
-    for (let i = 0; i < mutations.length; i++) {
-      const m = mutations[i];
+  // Single shared MutationObserver scoped strictly to the active comments thread container.
+  // Mutations are batched into a deferred macrotask so DOM queries never block Polymer's scroll/hydration frames.
+  let observedThreadContainer = null;
+  const pendingHrefAnchors = new Set();
+  const pendingAddedNodes = new Set();
+  const pendingRemovedParents = new Set();
+  let mutationFlushTimer = null;
 
-      // Handle element reuse / href changes (virtual DOM recycling)
-      if (m.type === 'attributes' && m.attributeName === 'href') {
-        const anchor = m.target;
-        if (isAuthorAnchor(anchor) && anchor.href) {
-          const comment = anchor.closest('ytd-comment-view-model');
-          if (comment) {
-            const state = commentState.get(comment);
-            if (state && (state.resolvedTarget === anchor.href || state.activeTarget === anchor.href)) {
-              continue;
-            }
-            if (state?.activeTarget && state.activeTarget !== anchor.href) {
-              const ctrl = activeControllers.get(comment);
-              if (ctrl) {
-                ctrl.abort();
-                activeControllers.delete(comment);
-                activeControllerSet.delete(ctrl);
-              }
-              state.activeTarget = null;
-            }
-            if (state?.resolvedTarget && state.resolvedTarget !== anchor.href) {
-              const badge = state.badge?.isConnected
-                ? state.badge
-                : state.header?.querySelector('.subscriber-count');
-              if (badge) badge.classList.add('is-loading');
-              state.resolvedTarget = null;
-              pendingBadgeWrites.delete(comment);
-              queueComment(comment, true);
-            } else if (state?.awaitingHref) {
-              state.awaitingHref = false;
-              pendingBadgeWrites.delete(comment);
-              queueComment(comment, true);
-            } else if (!observedComments.has(comment)) {
-              queueComment(comment);
-            }
-          }
+  const clearPendingMutations = () => {
+    if (mutationFlushTimer !== null) {
+      clearTimeout(mutationFlushTimer);
+      mutationFlushTimer = null;
+    }
+    pendingHrefAnchors.clear();
+    pendingAddedNodes.clear();
+    pendingRemovedParents.clear();
+  };
+
+  const flushPendingMutations = () => {
+    mutationFlushTimer = null;
+
+    if (pendingHrefAnchors.size > 0) {
+      const anchors = Array.from(pendingHrefAnchors);
+      pendingHrefAnchors.clear();
+      for (let i = 0; i < anchors.length; i++) {
+        const anchor = anchors[i];
+        if (!anchor.isConnected || !anchor.href) continue;
+        const comment = anchor.closest('ytd-comment-view-model');
+        if (!comment || !comment.isConnected) continue;
+
+        const state = commentState.get(comment);
+        if (state && (state.resolvedTarget === anchor.href || state.activeTarget === anchor.href)) {
+          continue;
         }
-        continue;
+        if (state?.activeTarget && state.activeTarget !== anchor.href) {
+          const ctrl = activeControllers.get(comment);
+          if (ctrl) {
+            ctrl.abort();
+            activeControllers.delete(comment);
+            activeControllerSet.delete(ctrl);
+          }
+          state.activeTarget = null;
+        }
+        // Handle recycled DOM nodes (e.g., video -> video navigation) even when state was reset
+        const existingBadge =
+          state?.badge?.isConnected
+            ? state.badge
+            : (state?.header?.querySelector('.subscriber-count') ||
+              comment.querySelector('div#header-author .subscriber-count'));
+        if (existingBadge && existingBadge.dataset.target && existingBadge.dataset.target !== anchor.href) {
+          existingBadge.classList.add('is-loading');
+        }
+        if (state) {
+          if (state.resolvedTarget && state.resolvedTarget !== anchor.href) {
+            state.resolvedTarget = null;
+          }
+          state.awaitingHref = false;
+        }
+        pendingBadgeWrites.delete(comment);
+        queueComment(comment, true);
       }
+    }
 
-      // Handle newly added comments and header elements
-      const added = m.addedNodes;
-      for (let j = 0; j < added.length; j++) {
-        const node = added[j];
-        if (node.nodeType !== 1) continue;
-        if (node.classList.contains('subscriber-count')) continue;
+    if (pendingAddedNodes.size > 0) {
+      const nodes = Array.from(pendingAddedNodes);
+      pendingAddedNodes.clear();
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!node.isConnected) continue;
 
         const tag = node.tagName;
         if (tag === 'YTD-COMMENT-VIEW-MODEL') {
@@ -1320,6 +1339,64 @@
           }
         }
       }
+    }
+
+    if (pendingRemovedParents.size > 0) {
+      const parents = Array.from(pendingRemovedParents);
+      pendingRemovedParents.clear();
+      for (let i = 0; i < parents.length; i++) {
+        const parentComment = parents[i];
+        if (!parentComment.isConnected) continue;
+        const state = commentState.get(parentComment);
+        if (state) {
+          state.badge = null;
+          state.resolvedTarget = null;
+        }
+        pendingBadgeWrites.delete(parentComment);
+        queueComment(parentComment, true);
+      }
+    }
+  };
+
+  const scheduleMutationFlush = () => {
+    if (mutationFlushTimer === null) {
+      mutationFlushTimer = setTimeout(flushPendingMutations, 0);
+    }
+  };
+
+  const commentsObserver = new MutationObserver((mutations) => {
+    let hasWork = false;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+
+      // Handle element reuse / href changes (virtual DOM recycling)
+      if (m.type === 'attributes' && m.attributeName === 'href') {
+        const anchor = m.target;
+        if (isAuthorAnchor(anchor) && anchor.href) {
+          pendingHrefAnchors.add(anchor);
+          hasWork = true;
+        }
+        continue;
+      }
+
+      // Handle newly added comments and header elements
+      const added = m.addedNodes;
+      for (let j = 0; j < added.length; j++) {
+        const node = added[j];
+        if (node.nodeType !== 1) continue;
+        if (node.classList.contains('subscriber-count')) continue;
+        const tag = node.tagName;
+        if (
+          tag === 'YTD-COMMENT-VIEW-MODEL' ||
+          node.id === 'header-author' ||
+          node.id === 'author-text' ||
+          node.id === 'name' ||
+          (node.childElementCount > 0 && !SKIP_CONTAINER_TAGS.has(tag))
+        ) {
+          pendingAddedNodes.add(node);
+          hasWork = true;
+        }
+      }
 
       // Re-queue comment only if our own badge was removed externally
       const removed = m.removedNodes;
@@ -1328,16 +1405,14 @@
         if (node.nodeType === 1 && node.classList.contains('subscriber-count')) {
           const parentComment = m.target.closest?.('ytd-comment-view-model');
           if (parentComment) {
-            const state = commentState.get(parentComment);
-            if (state) {
-              state.badge = null;
-              state.resolvedTarget = null;
-            }
-            pendingBadgeWrites.delete(parentComment);
-            queueComment(parentComment, true);
+            pendingRemovedParents.add(parentComment);
+            hasWork = true;
           }
         }
       }
+    }
+    if (hasWork) {
+      scheduleMutationFlush();
     }
   });
 
@@ -1346,33 +1421,66 @@
   const getShortsCommentsPanel = () =>
     document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-comments-section"]');
 
-  const attachCommentsObserver = (panelTarget) => {
-    let threadContainer = null;
+  const getActiveCommentsContainer = (panelTarget) => {
     if (panelTarget) {
-      threadContainer = panelTarget.querySelector('ytd-comments') || panelTarget;
-    } else {
-      const panel = isShorts() ? getShortsCommentsPanel() : null;
-      if (panel) {
-        if (panel.getAttribute('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') {
-          return false;
-        }
-        threadContainer = panel.querySelector('ytd-comments') || panel;
-      } else {
-        threadContainer =
-          document.querySelector('ytd-comments') ||
-          document.querySelector('#comments');
+      return panelTarget.querySelector('ytd-comments') || panelTarget;
+    }
+    if (isShorts()) {
+      const panel = getShortsCommentsPanel();
+      if (!panel || panel.getAttribute('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') {
+        return null;
+      }
+      return panel.querySelector('ytd-comments') || panel;
+    }
+    if (location.pathname === '/watch') {
+      // Strictly prefer the watch page's own #comments, never the hidden Shorts/engagement panel ytd-comments
+      const watchFlexy =
+        document.querySelector('ytd-watch-flexy:not([hidden])') ||
+        document.querySelector('ytd-watch-flexy');
+      if (watchFlexy) {
+        const watchComments = watchFlexy.querySelector('ytd-comments#comments, #comments');
+        if (watchComments) return watchComments;
+      }
+      const byId = document.querySelector('ytd-comments#comments');
+      if (byId && !byId.closest('ytd-engagement-panel-section-list-renderer')) return byId;
+      return null;
+    }
+    // /post/ or community page
+    const postBrowse = document.querySelector('ytd-browse:not([hidden])');
+    if (postBrowse) {
+      const postComments = postBrowse.querySelector('ytd-comments#comments, ytd-comments');
+      if (postComments) return postComments;
+    }
+    const candidates = document.querySelectorAll('ytd-comments');
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c.closest('[hidden]') && !c.closest('ytd-engagement-panel-section-list-renderer')) {
+        return c;
       }
     }
+    return null;
+  };
 
+  const detachCommentsObserver = () => {
+    clearPendingMutations();
+    commentsObserver.disconnect();
+    observedThreadContainer = null;
+  };
+
+  const attachCommentsObserver = (panelTarget) => {
+    const threadContainer = getActiveCommentsContainer(panelTarget);
     if (!threadContainer) return false;
 
-    commentsObserver.disconnect();
-    commentsObserver.observe(threadContainer, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['href'],
-    });
+    if (observedThreadContainer !== threadContainer) {
+      detachCommentsObserver();
+      observedThreadContainer = threadContainer;
+      commentsObserver.observe(threadContainer, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['href'],
+      });
+    }
 
     const existing = threadContainer.getElementsByTagName('ytd-comment-view-model');
     for (let i = 0; i < existing.length; i++) {
@@ -1388,8 +1496,28 @@
   };
 
   let pageObserver = null;
+  let pageObserverTarget = null;
+  let pageObserverSubtree = false;
   let shortsPanelObserver = null;
   let rafId = null;
+  let bootstrapTimer = null;
+
+  const stopBootstrapObserver = () => {
+    if (pageObserver) {
+      pageObserver.disconnect();
+      pageObserver = null;
+    }
+    pageObserverTarget = null;
+    pageObserverSubtree = false;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (bootstrapTimer !== null) {
+      clearTimeout(bootstrapTimer);
+      bootstrapTimer = null;
+    }
+  };
 
   const setupShortsComments = () => {
     const panel = getShortsCommentsPanel();
@@ -1400,7 +1528,7 @@
       if (isExpanded) {
         attachCommentsObserver(panel);
       } else {
-        commentsObserver.disconnect();
+        detachCommentsObserver();
         resetViewportObserver();
       }
     };
@@ -1415,6 +1543,40 @@
     return true;
   };
 
+  // Pick the narrowest possible bootstrap target so #movie_player mutations NEVER wake pageObserver
+  const getBootstrapTarget = () => {
+    if (isShorts()) {
+      const panels = document.querySelector('ytd-shorts #panels, #panels');
+      if (panels) return { target: panels, subtree: false };
+      const pm = document.querySelector('ytd-page-manager');
+      return { target: pm || document.body, subtree: false };
+    }
+    if (location.pathname === '/watch') {
+      const below = document.querySelector('ytd-watch-flexy:not([hidden]) #below, ytd-watch-flexy #below');
+      if (below) return { target: below, subtree: true };
+      const watchFlexy = document.querySelector('ytd-watch-flexy:not([hidden]), ytd-watch-flexy');
+      if (watchFlexy) return { target: watchFlexy, subtree: false };
+      const pm = document.querySelector('ytd-page-manager');
+      return { target: pm || document.body, subtree: false };
+    }
+    const postBrowse = document.querySelector('ytd-browse:not([hidden])');
+    if (postBrowse) return { target: postBrowse, subtree: true };
+    const pm = document.querySelector('ytd-page-manager');
+    return { target: pm || document.body, subtree: false };
+  };
+
+  const rebindBootstrapTargetIfNarrower = () => {
+    if (!pageObserver) return;
+    const next = getBootstrapTarget();
+    if (!next.target) return;
+    if (next.target !== pageObserverTarget || next.subtree !== pageObserverSubtree) {
+      pageObserver.disconnect();
+      pageObserverTarget = next.target;
+      pageObserverSubtree = next.subtree;
+      pageObserver.observe(pageObserverTarget, { childList: true, subtree: pageObserverSubtree });
+    }
+  };
+
   const init = () => {
     cachedOpInfo = null;
 
@@ -1426,57 +1588,75 @@
       if (attachCommentsObserver()) return;
     }
 
-    // Lightweight bootstrap observer: waits only until required container appears, throttled with rAF
+    stopBootstrapObserver();
+
+    // Scoped bootstrap observer: NEVER observes ytd-page-manager with subtree:true (avoids #movie_player churn)
+    // and auto-disconnects after 15s (e.g. livestreams or videos with comments disabled).
     pageObserver = new MutationObserver(() => {
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        if (isShorts()) {
-          if (setupShortsComments()) {
-            if (pageObserver) {
-              pageObserver.disconnect();
-              pageObserver = null;
-            }
-          }
+        if (!isCommentsRoute()) {
+          stopBootstrapObserver();
+          return;
+        }
+        const attached = isShorts() ? setupShortsComments() : attachCommentsObserver();
+        if (attached) {
+          stopBootstrapObserver();
         } else {
-          if (attachCommentsObserver()) {
-            if (pageObserver) {
-              pageObserver.disconnect();
-              pageObserver = null;
-            }
-          }
+          rebindBootstrapTargetIfNarrower();
         }
       });
     });
 
-    const pageTarget = document.querySelector('ytd-page-manager') || document.body;
-    pageObserver.observe(pageTarget, { childList: true, subtree: true });
+    const initial = getBootstrapTarget();
+    if (initial.target) {
+      pageObserverTarget = initial.target;
+      pageObserverSubtree = initial.subtree;
+      pageObserver.observe(pageObserverTarget, { childList: true, subtree: pageObserverSubtree });
+    }
+
+    bootstrapTimer = setTimeout(stopBootstrapObserver, 15000);
   };
 
-  init();
-
-  // Clean SPA navigation handling with complete observer teardown
-  window.addEventListener('yt-navigate-finish', () => {
+  const teardownForNavigation = () => {
     cachedContext = null;
-    commentsObserver.disconnect();
+    detachCommentsObserver();
     resetViewportObserver();
-    if (pageObserver) {
-      pageObserver.disconnect();
-      pageObserver = null;
-    }
+    stopBootstrapObserver();
     if (shortsPanelObserver) {
       shortsPanelObserver.disconnect();
       shortsPanelObserver = null;
-    }
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
     }
     if (cooldownTimer) {
       clearTimeout(cooldownTimer);
       cooldownTimer = null;
     }
     requestQueue.length = 0;
+  };
+
+  init();
+
+  // Immediately stop observers & in-flight work when leaving a page
+  window.addEventListener('yt-navigate-start', teardownForNavigation);
+
+  // Clean SPA navigation handling with complete observer teardown
+  window.addEventListener('yt-navigate-finish', () => {
+    teardownForNavigation();
     init();
+  });
+
+  // Catch late comment container hydration without keeping a broad subtree observer alive
+  window.addEventListener('yt-page-data-updated', () => {
+    if (!isCommentsRoute()) return;
+    if (isShorts()) {
+      if (!shortsPanelObserver && setupShortsComments()) {
+        stopBootstrapObserver();
+      }
+    } else if (!observedThreadContainer || !observedThreadContainer.isConnected) {
+      if (attachCommentsObserver()) {
+        stopBootstrapObserver();
+      }
+    }
   });
 })();
