@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube - Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      1.5.1
+// @version      1.6.1
 // @description  Your favourite creators don't care about your eyes opening fully white pages in their videos? Care about your eyes yourself with Flashbang Defender.
 // @author       EndzE
 // @license      MIT
@@ -30,6 +30,7 @@
     const STORAGE_KEY_MODE = "yt_flashbang_defender_mode";
     const STORAGE_KEY_MANUAL_GAIN = "yt_flashbang_defender_manual_gain";
     const STORAGE_KEY_AUTO_SENSITIVITY = "yt_flashbang_defender_auto_sensitivity";
+    const STORAGE_KEY_PASS1_GRID = "yt_flashbang_defender_pass1_grid";
 
     const MIN_MANUAL_GAIN = 0.10;
     const MAX_MANUAL_GAIN = 0.95;
@@ -38,6 +39,9 @@
     const MIN_AUTO_SENSITIVITY = 0.00;
     const MAX_AUTO_SENSITIVITY = 1.00;
     const DEFAULT_AUTO_SENSITIVITY = 0.50;
+
+    const PASS1_GRID_OPTIONS = [2, 3, 4];
+    const DEFAULT_PASS1_GRID = 3;
 
     function clampManualGain(val) {
         const num = typeof val === "number" ? val : parseFloat(val);
@@ -49,6 +53,11 @@
         const num = typeof val === "number" ? val : parseFloat(val);
         if (!Number.isFinite(num)) return DEFAULT_AUTO_SENSITIVITY;
         return Math.min(MAX_AUTO_SENSITIVITY, Math.max(MIN_AUTO_SENSITIVITY, num));
+    }
+
+    function clampPass1Grid(val) {
+        const num = typeof val === "number" ? Math.round(val) : parseInt(val, 10);
+        return PASS1_GRID_OPTIONS.includes(num) ? num : DEFAULT_PASS1_GRID;
     }
 
     function readRawSetting(key, fallback) {
@@ -92,10 +101,14 @@
     const getSavedAutoSensitivity = () => clampAutoSensitivity(readRawSetting(STORAGE_KEY_AUTO_SENSITIVITY, DEFAULT_AUTO_SENSITIVITY));
     const saveAutoSensitivity = (val) => writeSetting(STORAGE_KEY_AUTO_SENSITIVITY, clampAutoSensitivity(val));
 
+    const getSavedPass1Grid = () => clampPass1Grid(readRawSetting(STORAGE_KEY_PASS1_GRID, DEFAULT_PASS1_GRID));
+    const savePass1Grid = (val) => writeSetting(STORAGE_KEY_PASS1_GRID, clampPass1Grid(val));
+
     let isEnabled = getSavedEnabled();
     let currentMode = getSavedMode(); // "auto" | "manual"
     let manualGain = getSavedManualGain(); // 0.10 - 0.95
     let autoSensitivity = getSavedAutoSensitivity(); // 0.00 - 1.00 (default 0.50)
+    let pass1Grid = getSavedPass1Grid(); // 2 | 3 | 4 (stratified NxN bilinear taps per 32x18 cell)
 
     // --- WebGL2 Shaders (100% Core WebGL2, Zero Extensions, 1x1 RGBA32UI State) ---
     // Pass 1 VS: Pre-flips Y once per vertex
@@ -111,11 +124,22 @@ void main() {
     gl_Position = vec4(pos, 0.0, 1.0);
 }`;
 
-    // Pass 1 FS: 32x18 parallel downsample + previous-frame luma diff
+    // Pass 1 FS generator: 32x18 parallel downsample (stratified NxN bilinear taps) + previous-frame luma diff
     // Output RGBA8: (whiteness, packedActive, currLuma, lumaDiff)
     // packedActive: 0/255=none, 85/255=prevOnly, 170/255=currOnly, 255/255=both
     //   => currActive is (g >= 0.5), diffActive is (g >= 0.2)
-    const PASS1_FRAG_SRC = `#version 300 es
+    function buildPass1FragSrc(gridSize) {
+        const n = clampPass1Grid(gridSize);
+        const taps = [];
+        for (let y = 0; y < n; y++) {
+            const oy = ((y + 0.5) / n - 0.5).toFixed(8);
+            for (let x = 0; x < n; x++) {
+                const ox = ((x + 0.5) / n - 0.5).toFixed(8);
+                taps.push(`texture(uVideo, vUv + vec2(${ox} / 32.0, ${oy} / 18.0)).rgb`);
+            }
+        }
+        const inv = (1.0 / (n * n)).toFixed(8);
+        return `#version 300 es
 precision mediump float;
 uniform mediump sampler2D uVideo;
 uniform mediump sampler2D uPrevDown;
@@ -123,12 +147,8 @@ in highp vec2 vUv;
 out vec4 outColor;
 
 void main() {
-    const vec2 h = vec2(0.25 / 32.0, 0.25 / 18.0);
-    vec3 rgb = 0.25 * (
-        texture(uVideo, vUv + vec2(-h.x, -h.y)).rgb +
-        texture(uVideo, vUv + vec2( h.x, -h.y)).rgb +
-        texture(uVideo, vUv + vec2(-h.x,  h.y)).rgb +
-        texture(uVideo, vUv + vec2( h.x,  h.y)).rgb
+    vec3 rgb = ${inv} * (
+        ${taps.join(" +\n        ")}
     );
     float maxC = max(rgb.r, max(rgb.g, rgb.b));
     float currActive = step(16.0 / 255.0, maxC);
@@ -144,6 +164,7 @@ void main() {
 
     outColor = vec4(w, packedActive, currLuma, lumaDiff);
 }`;
+    }
 
     // Pass 2 VS: Varying-free fullscreen triangle for 1x1 state reduction
     const VERT_PASS2_SRC = `#version 300 es
@@ -236,6 +257,7 @@ const float MIN_ACTIVE_PIXELS     = 144.0;
 const float MAX_WHITE_LUMA        = 140.0 / 255.0;
 const float AUTO_AIM              = 0.55;
 const float BASELINE_TAU_MS       = 1000.0;
+const float BASELINE_DOWN_TAU_MS  = 250.0;
 const float MIN_GAIN              = 0.05;
 
 const float SCENE_CUT_DIFF        = 0.22;
@@ -341,7 +363,7 @@ void main() {
     // Sensitivity-scaled thresholds (0.0 = strictest, 0.5 = balanced default, 1.0 = most sensitive)
     float sens = clamp(uSensitivity, 0.0, 1.0);
     float sustainedPeak  = mix(238.0 / 255.0, 214.0 / 255.0, sens);
-    float sustainedMean  = mix(165.0 / 255.0, 115.0 / 255.0, sens);
+    float washMean       = mix(165.0 / 255.0, 115.0 / 255.0, sens);
     float sustainedRatio = mix(0.52, 0.24, sens);
     float flashPeak      = mix(225.0 / 255.0, 195.0 / 255.0, sens);
     float flashDelta     = mix(65.0 / 255.0, 25.0 / 255.0, sens);
@@ -349,13 +371,14 @@ void main() {
 
     bool isSustainedWhite =
         (whitePeak >= sustainedPeak) &&
-        (whiteMean >= sustainedMean) &&
         (whiteRatio >= sustainedRatio);
+
+    float flashSignal = max(whiteMean, whitePeak * min(1.0, whiteRatio / max(0.01, flashRatio)));
 
     bool isSuddenFlash =
         hasBaseline &&
         (whitePeak >= flashPeak) &&
-        ((whitePeak - baseline) >= flashDelta) &&
+        ((flashSignal - baseline) >= flashDelta) &&
         (whiteRatio >= flashRatio);
 
     bool isFlashing = isSustainedWhite || isSuddenFlash;
@@ -374,11 +397,12 @@ void main() {
             nextHold = 1.0;
         }
     } else {
-        if (isSceneCut && (!hasBaseline || whitePeak < baseline)) {
-            nextBaseline = whitePeak;
+        if (isSceneCut && (!hasBaseline || flashSignal < baseline)) {
+            nextBaseline = flashSignal;
         } else {
-            float alpha = 1.0 - exp(-uDtMs / BASELINE_TAU_MS);
-            nextBaseline = hasBaseline ? (baseline + alpha * (whitePeak - baseline)) : whitePeak;
+            float tau = (hasBaseline && flashSignal < baseline) ? BASELINE_DOWN_TAU_MS : BASELINE_TAU_MS;
+            float alpha = 1.0 - exp(-uDtMs / tau);
+            nextBaseline = hasBaseline ? (baseline + alpha * (flashSignal - baseline)) : flashSignal;
         }
         nextHasBaseline = true;
         nextHold = max(0.0, holdRemaining - (uDtMs / STROBE_HOLD_MS));
@@ -404,7 +428,7 @@ void main() {
     } else if (!isFlashing && nextHold <= 0.0) {
         float washFactor = max(
             smoothstep(sustainedRatio * 0.55, sustainedRatio * 0.95, whiteRatio),
-            smoothstep(sustainedMean * 1.05, sustainedMean * 1.35, whiteMean)
+            smoothstep(washMean * 1.05, washMean * 1.35, whiteMean)
         );
         float ceilingGain = clamp(MAX_WHITE_LUMA / max(0.004, whitePeak), MIN_GAIN, 1.0);
         float recoveryTarget = mix(1.0, ceilingGain, washFactor);
@@ -464,6 +488,8 @@ void main() {
     let gl = null;
     let glVao = null;
     let progPass1 = null;
+    let pass1Programs = Object.create(null);
+    let initPass1Grid = DEFAULT_PASS1_GRID;
     let progPass2a = null;
     let progPass2b = null;
     let progPass3 = null;
@@ -564,6 +590,14 @@ void main() {
     let sliderLabelEl = null;
     let sliderInputEl = null;
     let sliderValEl = null;
+    let tabGeneralEl = null;
+    let tabAdvancedEl = null;
+    let panelGeneralEl = null;
+    let panelAdvancedEl = null;
+    let gridValEl = null;
+    let gridBtns = [];
+    let gridMetaEl = null;
+    let activePopupTab = "general"; // "general" | "advanced"
     let isPopupOpen = false;
     let lastBtnStateKey = "";
 
@@ -624,6 +658,61 @@ void main() {
         lastUploadedSensitivity = autoSensitivity;
     }
 
+    function compileAndBindPass1Program(gridSize) {
+        if (!gl || isContextLost || webglFailed) return null;
+        const n = clampPass1Grid(gridSize);
+        if (pass1Programs[n]) return pass1Programs[n];
+
+        let vs = null;
+        let fs = null;
+        let prog = null;
+        try {
+            vs = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(vs, VERT_PASS1_SRC);
+            gl.compileShader(vs);
+
+            fs = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(fs, buildPass1FragSrc(n));
+            gl.compileShader(fs);
+
+            prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.linkProgram(prog);
+            if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+                throw new Error("Pass 1 link error: " + gl.getProgramInfoLog(prog));
+            }
+            gl.deleteShader(vs);
+            gl.deleteShader(fs);
+            vs = fs = null;
+
+            gl.useProgram(prog);
+            gl.uniform1i(gl.getUniformLocation(prog, "uVideo"), 0);
+            gl.uniform1i(gl.getUniformLocation(prog, "uPrevDown"), 1);
+            gl.useProgram(null);
+
+            pass1Programs[n] = prog;
+            return prog;
+        } catch {
+            if (vs) try { gl.deleteShader(vs); } catch { }
+            if (fs) try { gl.deleteShader(fs); } catch { }
+            if (prog) try { gl.deleteProgram(prog); } catch { }
+            handleFatalWebGLError();
+            return null;
+        }
+    }
+
+    function applyPass1Grid() {
+        needsStateReset = true;
+        if (!gl || isContextLost || webglFailed || !programsReady) return;
+        const nextProg = compileAndBindPass1Program(pass1Grid);
+        if (!nextProg) return;
+        progPass1 = nextProg;
+        if (isEnabled && currentMode === "auto" && activeVideo && activeVideo.paused && activeVideo.readyState >= 2) {
+            renderFrame(activeVideo, true, performance.now());
+        }
+    }
+
     function finalizePrograms() {
         if (!gl || !progPass1 || !progPass2a || !progPass2b || !progPass3) return false;
         try {
@@ -643,6 +732,7 @@ void main() {
             gl.useProgram(progPass1);
             gl.uniform1i(gl.getUniformLocation(progPass1, "uVideo"), 0);
             gl.uniform1i(gl.getUniformLocation(progPass1, "uPrevDown"), 1);
+            pass1Programs[initPass1Grid] = progPass1;
 
             gl.useProgram(progPass2a);
             gl.uniform1i(gl.getUniformLocation(progPass2a, "uCurrDown"), 1);
@@ -670,6 +760,11 @@ void main() {
             gl.useProgram(null);
 
             programsReady = true;
+            if (pass1Grid !== initPass1Grid) {
+                const switched = compileAndBindPass1Program(pass1Grid);
+                if (!switched) return false;
+                progPass1 = switched;
+            }
             return true;
         } catch {
             deletePendingShaders();
@@ -777,7 +872,9 @@ void main() {
             gl.bindVertexArray(glVao); // Permanently bound for this private context
 
             // Kick off all shader compiles & links upfront (non-blocking when KHR_parallel_shader_compile is present)
-            progPass1 = startProgramLink(gl, VERT_PASS1_SRC, PASS1_FRAG_SRC);
+            pass1Programs = Object.create(null);
+            initPass1Grid = pass1Grid;
+            progPass1 = startProgramLink(gl, VERT_PASS1_SRC, buildPass1FragSrc(initPass1Grid));
             progPass2a = startProgramLink(gl, VERT_PASS2_SRC, PASS2A_FRAG_SRC);
             progPass2b = startProgramLink(gl, VERT_PASS2_SRC, PASS2B_FRAG_SRC);
             progPass3 = startProgramLink(gl, VERT_PASS3_SRC, PASS3_FRAG_SRC);
@@ -858,7 +955,15 @@ void main() {
                 if (stateTex[1]) gl.deleteTexture(stateTex[1]);
                 if (stateFbo[0]) gl.deleteFramebuffer(stateFbo[0]);
                 if (stateFbo[1]) gl.deleteFramebuffer(stateFbo[1]);
-                if (progPass1) gl.deleteProgram(progPass1);
+                const deletedPass1 = new Set();
+                for (let i = 0; i < PASS1_GRID_OPTIONS.length; i++) {
+                    const p = pass1Programs[PASS1_GRID_OPTIONS[i]];
+                    if (p) {
+                        gl.deleteProgram(p);
+                        deletedPass1.add(p);
+                    }
+                }
+                if (progPass1 && !deletedPass1.has(progPass1)) gl.deleteProgram(progPass1);
                 if (progPass2a) gl.deleteProgram(progPass2a);
                 if (progPass2b) gl.deleteProgram(progPass2b);
                 if (progPass3) gl.deleteProgram(progPass3);
@@ -867,6 +972,7 @@ void main() {
         }
         glVao = null;
         progPass1 = progPass2a = progPass2b = progPass3 = null;
+        pass1Programs = Object.create(null);
         extParallelCompile = null;
         programsReady = false;
         videoTex = null;
@@ -1046,7 +1152,7 @@ html[dark] #yt-fbd-green-dot {
     position: fixed;
     top: 0;
     left: 0;
-    width: 232px;
+    width: 244px;
     background-color: rgba(28, 28, 28, 0.98);
     color: #ffffff;
     font-family: "Roboto", "Arial", sans-serif;
@@ -1172,6 +1278,107 @@ html[dark] #yt-fbd-green-dot {
     margin: 4px 0 2px 0;
     accent-color: #00e676;
     cursor: pointer;
+}
+.yt-fbd-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 2px;
+    margin: 2px 4px 6px 4px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
+}
+.yt-fbd-tab {
+    border: none;
+    border-radius: 6px;
+    padding: 5px 8px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.65);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+.yt-fbd-tab:hover {
+    color: #ffffff;
+}
+.yt-fbd-tab[aria-selected="true"] {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+}
+.yt-fbd-tab-panel[hidden] {
+    display: none;
+}
+.yt-fbd-adv-section {
+    padding: 4px 10px 6px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.yt-fbd-adv-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 500;
+    color: #ffffff;
+}
+#yt-fbd-grid-val {
+    font-size: 11px;
+    font-weight: 600;
+    color: #00e676;
+}
+.yt-fbd-adv-desc {
+    font-size: 11px;
+    line-height: 1.35;
+    color: rgba(255, 255, 255, 0.6);
+}
+.yt-fbd-grid-group {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
+    margin-top: 2px;
+}
+.yt-fbd-grid-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    padding: 7px 4px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.04);
+    color: rgba(255, 255, 255, 0.85);
+    font-family: inherit;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.yt-fbd-grid-btn:hover {
+    background-color: rgba(255, 255, 255, 0.1);
+}
+.yt-fbd-grid-btn[aria-checked="true"] {
+    background-color: rgba(0, 230, 118, 0.16);
+    border-color: rgba(0, 230, 118, 0.55);
+    color: #00e676;
+}
+.yt-fbd-grid-btn-title {
+    font-size: 12px;
+    font-weight: 600;
+}
+.yt-fbd-grid-btn-sub {
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.55);
+}
+.yt-fbd-grid-btn[aria-checked="true"] .yt-fbd-grid-btn-sub {
+    color: rgba(0, 230, 118, 0.85);
+}
+#yt-fbd-grid-meta {
+    font-size: 10.5px;
+    line-height: 1.35;
+    color: rgba(255, 255, 255, 0.5);
+    padding-top: 2px;
 }`;
         (document.head || document.documentElement).appendChild(styleEl);
     }
@@ -1948,6 +2155,29 @@ html[dark] #yt-fbd-green-dot {
         if (sliderContEl) {
             sliderContEl.dataset.disabled = "false";
         }
+
+        const isAdv = activePopupTab === "advanced";
+        if (tabGeneralEl) tabGeneralEl.setAttribute("aria-selected", isAdv ? "false" : "true");
+        if (tabAdvancedEl) tabAdvancedEl.setAttribute("aria-selected", isAdv ? "true" : "false");
+        if (panelGeneralEl) panelGeneralEl.hidden = isAdv;
+        if (panelAdvancedEl) panelAdvancedEl.hidden = !isAdv;
+
+        const taps = pass1Grid * pass1Grid;
+        if (gridValEl) {
+            gridValEl.textContent = `${pass1Grid}×${pass1Grid} (${taps} taps)`;
+        }
+        for (let i = 0; i < gridBtns.length; i++) {
+            const b = gridBtns[i];
+            if (!b) continue;
+            const active = parseInt(b.dataset.grid, 10) === pass1Grid;
+            b.setAttribute("aria-checked", active ? "true" : "false");
+        }
+        if (gridMetaEl) {
+            const cov1080 = ((taps * 4) / 3600 * 100).toFixed(2);
+            const cov4k = ((taps * 4) / 14400 * 100).toFixed(2);
+            const suffix = isAuto ? "" : " • Auto mode only";
+            gridMetaEl.textContent = `Cell area: ${cov1080}% @ 1080p • ${cov4k}% @ 4K${suffix}`;
+        }
     }
 
     function syncAllUI() {
@@ -1995,6 +2225,40 @@ html[dark] #yt-fbd-green-dot {
 
         header.append(headerTitle, powerPillEl);
         popup.appendChild(header);
+
+        const tabBar = document.createElement("div");
+        tabBar.className = "yt-fbd-tabs";
+        tabBar.setAttribute("role", "tablist");
+
+        function switchPopupTab(nextTab) {
+            if (activePopupTab === nextTab) return;
+            activePopupTab = nextTab;
+            updatePopupUI();
+            if (isPopupOpen && popupEl && btnEl) {
+                positionPopup(popupEl, btnEl);
+            }
+        }
+
+        tabGeneralEl = document.createElement("button");
+        tabGeneralEl.type = "button";
+        tabGeneralEl.className = "yt-fbd-tab";
+        tabGeneralEl.setAttribute("role", "tab");
+        tabGeneralEl.textContent = "General";
+        tabGeneralEl.addEventListener("click", () => switchPopupTab("general"));
+
+        tabAdvancedEl = document.createElement("button");
+        tabAdvancedEl.type = "button";
+        tabAdvancedEl.className = "yt-fbd-tab";
+        tabAdvancedEl.setAttribute("role", "tab");
+        tabAdvancedEl.textContent = "Advanced";
+        tabAdvancedEl.addEventListener("click", () => switchPopupTab("advanced"));
+
+        tabBar.append(tabGeneralEl, tabAdvancedEl);
+        popup.appendChild(tabBar);
+
+        panelGeneralEl = document.createElement("div");
+        panelGeneralEl.className = "yt-fbd-tab-panel";
+        panelGeneralEl.setAttribute("role", "tabpanel");
 
         const modeGroup = document.createElement("div");
         modeGroup.className = "yt-fbd-mode-group";
@@ -2045,7 +2309,7 @@ html[dark] #yt-fbd-green-dot {
         optAutoEl = createOption("auto", "Automatic", "0-frame GPU shader + scene-cut");
         optManualEl = createOption("manual", "Manual", "Static brightness filter");
         modeGroup.append(optAutoEl, optManualEl);
-        popup.appendChild(modeGroup);
+        panelGeneralEl.appendChild(modeGroup);
 
         sliderContEl = document.createElement("div");
         sliderContEl.id = "yt-fbd-slider-container";
@@ -2111,7 +2375,78 @@ html[dark] #yt-fbd-green-dot {
         });
 
         sliderContEl.appendChild(sliderInputEl);
-        popup.appendChild(sliderContEl);
+        panelGeneralEl.appendChild(sliderContEl);
+        popup.appendChild(panelGeneralEl);
+
+        panelAdvancedEl = document.createElement("div");
+        panelAdvancedEl.className = "yt-fbd-tab-panel";
+        panelAdvancedEl.setAttribute("role", "tabpanel");
+        panelAdvancedEl.hidden = true;
+
+        const advSection = document.createElement("div");
+        advSection.className = "yt-fbd-adv-section";
+
+        const advHeader = document.createElement("div");
+        advHeader.className = "yt-fbd-adv-header";
+
+        const advTitle = document.createElement("span");
+        advTitle.textContent = "Pass 1 Grid";
+
+        gridValEl = document.createElement("span");
+        gridValEl.id = "yt-fbd-grid-val";
+
+        advHeader.append(advTitle, gridValEl);
+
+        const advDesc = document.createElement("div");
+        advDesc.className = "yt-fbd-adv-desc";
+        advDesc.textContent = "Stratified bilinear taps per 32×18 cell. Higher grids reduce jitter on scrolling text, thin white panels, and HUDs.";
+
+        const gridGroup = document.createElement("div");
+        gridGroup.className = "yt-fbd-grid-group";
+        gridGroup.setAttribute("role", "radiogroup");
+        gridGroup.setAttribute("aria-label", "Pass 1 sampling grid");
+
+        const gridPresets = [
+            { grid: 2, title: "2×2", sub: "Fast" },
+            { grid: 3, title: "3×3", sub: "Balanced" },
+            { grid: 4, title: "4×4", sub: "Sharp" }
+        ];
+        gridBtns = [];
+
+        for (let i = 0; i < gridPresets.length; i++) {
+            const preset = gridPresets[i];
+            const gBtn = document.createElement("button");
+            gBtn.type = "button";
+            gBtn.className = "yt-fbd-grid-btn";
+            gBtn.dataset.grid = String(preset.grid);
+            gBtn.setAttribute("role", "radio");
+
+            const gTitle = document.createElement("span");
+            gTitle.className = "yt-fbd-grid-btn-title";
+            gTitle.textContent = preset.title;
+
+            const gSub = document.createElement("span");
+            gSub.className = "yt-fbd-grid-btn-sub";
+            gSub.textContent = preset.sub;
+
+            gBtn.append(gTitle, gSub);
+            gBtn.addEventListener("click", () => {
+                if (pass1Grid === preset.grid) return;
+                pass1Grid = preset.grid;
+                savePass1Grid(pass1Grid);
+                applyPass1Grid();
+                updatePopupUI();
+            });
+            gridBtns.push(gBtn);
+            gridGroup.appendChild(gBtn);
+        }
+
+        gridMetaEl = document.createElement("div");
+        gridMetaEl.id = "yt-fbd-grid-meta";
+
+        advSection.append(advHeader, advDesc, gridGroup, gridMetaEl);
+        panelAdvancedEl.appendChild(advSection);
+        popup.appendChild(panelAdvancedEl);
 
         document.body.appendChild(popup);
         popupEl = popup;
@@ -2125,7 +2460,7 @@ html[dark] #yt-fbd-green-dot {
         popup.style.display = "flex";
 
         const rect = btn.getBoundingClientRect();
-        const popupW = popup.offsetWidth || 232;
+        const popupW = popup.offsetWidth || 244;
         const popupH = popup.offsetHeight || 190;
 
         let top = rect.bottom + margin;
@@ -2469,6 +2804,9 @@ html[dark] #yt-fbd-green-dot {
             popupEl = null;
         }
         powerPillEl = optAutoEl = optManualEl = sliderContEl = sliderLabelEl = sliderInputEl = sliderValEl = null;
+        tabGeneralEl = tabAdvancedEl = panelGeneralEl = panelAdvancedEl = gridValEl = gridMetaEl = null;
+        gridBtns = [];
+        activePopupTab = "general";
 
         if (wrapperEl) {
             try { wrapperEl.remove(); } catch { }
