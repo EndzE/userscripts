@@ -1,17 +1,25 @@
 // ==UserScript==
-// @name         YouTube - Flashbang Defender
+// @name         Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      1.6.1
-// @description  Your favourite creators don't care about your eyes opening fully white pages in their videos? Care about your eyes yourself with Flashbang Defender.
+// @version      2.0.0
+// @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube and Twitch using a 0-frame WebGL2 shader.
 // @author       EndzE
 // @license      MIT
-// @icon         https://www.google.com/s2/favicons?sz=64&domain=youtube.com
+// @icon         data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%2318181b"/><path fill="none" stroke="%2300e676" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" d="M35 8 13 36h18l-2 20 22-28H33z"/></svg>
 // @homepageURL  https://github.com/EndzE/userscripts
 // @supportURL   https://github.com/EndzE/userscripts/issues
 // @match        https://www.youtube.com/*
 // @match        https://youtube.com/*
+// @match        https://www.twitch.tv/*
+// @match        https://twitch.tv/*
+// @match        https://clips.twitch.tv/*
+// @match        https://player.twitch.tv/*
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @run-at       document-idle
 // @downloadURL  https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-flashbang-defender.user.js
 // @updateURL    https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-flashbang-defender.user.js
@@ -20,17 +28,42 @@
 (function () {
     "use strict";
 
-    // Teardown any previous instance in the same execution context
+    // Teardown any previous instance (including legacy v1.x YouTube-only instances) in the same execution context
+    if (typeof window.__FBD_STOP__ === "function") {
+        try { window.__FBD_STOP__(); } catch { }
+    }
     if (typeof window.__YT_FBD_STOP__ === "function") {
         try { window.__YT_FBD_STOP__(); } catch { }
     }
 
-    // --- Persistence (single backend, always validated) ---
-    const STORAGE_KEY_ENABLED = "yt_flashbang_defender_enabled";
-    const STORAGE_KEY_MODE = "yt_flashbang_defender_mode";
-    const STORAGE_KEY_MANUAL_GAIN = "yt_flashbang_defender_manual_gain";
-    const STORAGE_KEY_AUTO_SENSITIVITY = "yt_flashbang_defender_auto_sensitivity";
-    const STORAGE_KEY_PASS1_GRID = "yt_flashbang_defender_pass1_grid";
+    // --- Platform Detection ---
+    const PLATFORM_LIST = [
+        { id: "youtube", label: "YouTube" },
+        { id: "twitch", label: "Twitch" }
+    ];
+
+    function detectPlatform() {
+        const host = location.hostname.toLowerCase();
+        if (host === "youtube.com" || host.endsWith(".youtube.com")) return "youtube";
+        if (host === "twitch.tv" || host.endsWith(".twitch.tv")) return "twitch";
+        return null;
+    }
+
+    const PLATFORM = detectPlatform();
+    if (!PLATFORM) return;
+    const IS_YOUTUBE = PLATFORM === "youtube";
+    const IS_TWITCH = PLATFORM === "twitch";
+
+    // --- Per-Platform Persistence (always validated, strictly namespaced per platform) ---
+    function siteEnabledKey(platformId) {
+        return `fbd_${platformId}_site_enabled`;
+    }
+
+    const STORAGE_KEY_ENABLED = `fbd_${PLATFORM}_enabled`;
+    const STORAGE_KEY_MODE = `fbd_${PLATFORM}_mode`;
+    const STORAGE_KEY_MANUAL_GAIN = `fbd_${PLATFORM}_manual_gain`;
+    const STORAGE_KEY_AUTO_SENSITIVITY = `fbd_${PLATFORM}_auto_sensitivity`;
+    const STORAGE_KEY_PASS1_GRID = `fbd_${PLATFORM}_pass1_grid`;
 
     const MIN_MANUAL_GAIN = 0.10;
     const MAX_MANUAL_GAIN = 0.95;
@@ -60,6 +93,13 @@
         return PASS1_GRID_OPTIONS.includes(num) ? num : DEFAULT_PASS1_GRID;
     }
 
+    function parseBool(val, fallback) {
+        if (typeof val === "boolean") return val;
+        if (val === "false" || val === 0 || val === "0") return false;
+        if (val === "true" || val === 1 || val === "1") return true;
+        return fallback;
+    }
+
     function readRawSetting(key, fallback) {
         try {
             if (typeof GM_getValue === "function") {
@@ -82,26 +122,37 @@
         } catch { }
     }
 
-    const getSavedEnabled = () => {
-        const val = readRawSetting(STORAGE_KEY_ENABLED, true);
-        if (typeof val === "boolean") return val;
-        return val === "false" ? false : true;
-    };
+    const MISSING_SENTINEL = "__FBD_MISSING__";
+
+    function readPlatformSetting(key, legacyYtKey, fallback) {
+        const val = readRawSetting(key, MISSING_SENTINEL);
+        if (val !== MISSING_SENTINEL && val !== undefined) return val;
+        if (IS_YOUTUBE && legacyYtKey) {
+            const legacy = readRawSetting(legacyYtKey, MISSING_SENTINEL);
+            if (legacy !== MISSING_SENTINEL && legacy !== undefined) return legacy;
+        }
+        return fallback;
+    }
+
+    const getPlatformSiteEnabled = (platformId) => parseBool(readRawSetting(siteEnabledKey(platformId), true), true);
+    const savePlatformSiteEnabled = (platformId, val) => writeSetting(siteEnabledKey(platformId), Boolean(val));
+
+    const getSavedEnabled = () => parseBool(readPlatformSetting(STORAGE_KEY_ENABLED, "yt_flashbang_defender_enabled", true), true);
     const saveEnabled = (val) => writeSetting(STORAGE_KEY_ENABLED, Boolean(val));
 
     const getSavedMode = () => {
-        const val = readRawSetting(STORAGE_KEY_MODE, "auto");
+        const val = readPlatformSetting(STORAGE_KEY_MODE, "yt_flashbang_defender_mode", "auto");
         return val === "manual" ? "manual" : "auto";
     };
     const saveMode = (val) => writeSetting(STORAGE_KEY_MODE, val === "manual" ? "manual" : "auto");
 
-    const getSavedManualGain = () => clampManualGain(readRawSetting(STORAGE_KEY_MANUAL_GAIN, DEFAULT_MANUAL_GAIN));
+    const getSavedManualGain = () => clampManualGain(readPlatformSetting(STORAGE_KEY_MANUAL_GAIN, "yt_flashbang_defender_manual_gain", DEFAULT_MANUAL_GAIN));
     const saveManualGain = (val) => writeSetting(STORAGE_KEY_MANUAL_GAIN, clampManualGain(val));
 
-    const getSavedAutoSensitivity = () => clampAutoSensitivity(readRawSetting(STORAGE_KEY_AUTO_SENSITIVITY, DEFAULT_AUTO_SENSITIVITY));
+    const getSavedAutoSensitivity = () => clampAutoSensitivity(readPlatformSetting(STORAGE_KEY_AUTO_SENSITIVITY, "yt_flashbang_defender_auto_sensitivity", DEFAULT_AUTO_SENSITIVITY));
     const saveAutoSensitivity = (val) => writeSetting(STORAGE_KEY_AUTO_SENSITIVITY, clampAutoSensitivity(val));
 
-    const getSavedPass1Grid = () => clampPass1Grid(readRawSetting(STORAGE_KEY_PASS1_GRID, DEFAULT_PASS1_GRID));
+    const getSavedPass1Grid = () => clampPass1Grid(readPlatformSetting(STORAGE_KEY_PASS1_GRID, "yt_flashbang_defender_pass1_grid", DEFAULT_PASS1_GRID));
     const savePass1Grid = (val) => writeSetting(STORAGE_KEY_PASS1_GRID, clampPass1Grid(val));
 
     let isEnabled = getSavedEnabled();
@@ -533,10 +584,10 @@ void main() {
     // Cached layout state (avoids 60Hz DOM/layout reads)
     let layoutDirty = true;
     let layoutRafId = null;
-    let cachedCssW = 0;
-    let cachedCssH = 0;
-    let cachedLeft = NaN;
-    let cachedTop = NaN;
+    let cachedCssWStr = "";
+    let cachedCssHStr = "";
+    let cachedLeftStr = "";
+    let cachedTopStr = "";
     let cachedTransform = "";
     let cachedObjectFit = "";
     let cachedVideoW = 0;
@@ -557,8 +608,10 @@ void main() {
     let lastFrameTime = 0;
     let lastPresentedFrames = -1;
     let lastVideoTime = -1;
+    let lastVideoSrc = "";
 
     // --- Runtime / Lifecycle State ---
+    let isRuntimeActive = false;
     let activeVideo = null;
     let videoSupportsVfc = false;
     let frameHandle = null;
@@ -572,9 +625,16 @@ void main() {
     let videoIntersectionObserver = null;
     let videoResizeObserver = null;
     let videoStyleObserver = null;
-    let actionBarObserver = null;
-    let observedActionBar = null;
-    let actionBarSyncQueued = false;
+    let videoRefObserver = null;
+    let observedVideoRef = null;
+    let videoRefSyncQueued = false;
+    let barObserver = null;
+    let observedBar = null;
+    let barSyncQueued = false;
+
+    // Userscript menu & cross-tab listener handles
+    let menuCommandIds = [];
+    let valueListenerIds = [];
 
     // Cached UI element references
     let styleEl = null;
@@ -597,6 +657,7 @@ void main() {
     let gridValEl = null;
     let gridBtns = [];
     let gridMetaEl = null;
+    let platformPills = Object.create(null);
     let activePopupTab = "general"; // "general" | "advanced"
     let isPopupOpen = false;
     let lastBtnStateKey = "";
@@ -796,7 +857,7 @@ void main() {
         if (compilePollRafId !== null || programsReady || webglFailed || isContextLost) return;
         compilePollRafId = requestAnimationFrame(() => {
             compilePollRafId = null;
-            if (!isEnabled || currentMode !== "auto" || !activeVideo || webglFailed || isContextLost) return;
+            if (!isRuntimeActive || !isEnabled || currentMode !== "auto" || !activeVideo || webglFailed || isContextLost) return;
             if (checkProgramsReady()) {
                 if (activeVideo.paused && activeVideo.readyState >= 2) {
                     renderFrame(activeVideo, true, performance.now());
@@ -1019,7 +1080,7 @@ void main() {
         layoutDirty = true;
         cachedTargetW = 0;
         cachedTargetH = 0;
-        if (initWebGLResources() && isEnabled && currentMode === "auto" && activeVideo) {
+        if (isRuntimeActive && initWebGLResources() && isEnabled && currentMode === "auto" && activeVideo) {
             syncCanvasLayout();
             if (activeVideo.paused && activeVideo.readyState >= 2) {
                 renderFrame(activeVideo, true, performance.now());
@@ -1029,26 +1090,93 @@ void main() {
         }
     }
 
-    function ensureStyles() {
-        if (styleEl && styleEl.isConnected) return;
-        document.getElementById("yt-fbd-styles")?.remove();
-        styleEl = document.createElement("style");
-        styleEl.id = "yt-fbd-styles";
-        styleEl.textContent = `
-#yt-fbd-webgl-canvas {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 0;
-    height: 0;
-    pointer-events: none;
-    display: none;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    contain: strict;
+    // --- Styles (only the active platform's button CSS is injected) ---
+    function buildPlatformCSS() {
+        const fontFamily = IS_TWITCH
+            ? 'var(--font-base, "Inter", "Roobert", "Helvetica Neue", Helvetica, Arial, sans-serif)'
+            : '"Roboto", "Arial", sans-serif';
+        const popupBg = IS_TWITCH ? "rgba(24, 24, 27, 0.98)" : "rgba(28, 28, 28, 0.98)";
+        const canvasInitDim = IS_TWITCH ? "width: 100%; height: 100%;" : "width: 0; height: 0;";
+
+        const buttonCSS = IS_TWITCH ? `
+#fbd-wrapper {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    margin: 0 2px 0 0;
+    flex-shrink: 0;
 }
-#yt-flashbang-defender-wrapper {
+#fbd-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 9999px;
+    border: none;
+    background-color: transparent;
+    color: var(--color-text-overlay, #ffffff);
+    cursor: pointer;
+    padding: 0;
+    margin: 0;
+    box-sizing: border-box;
+    transition: background-color 0.15s ease;
+}
+#fbd-wrapper:hover #fbd-btn {
+    background-color: rgba(255, 255, 255, 0.2);
+}
+#fbd-btn:active {
+    background-color: rgba(255, 255, 255, 0.28);
+}
+#fbd-btn:focus-visible {
+    outline: 2px solid var(--color-accent, #9147ff);
+    outline-offset: -2px;
+}
+#fbd-green-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background-color: #00e676;
+    box-shadow: 0 0 4px rgba(0, 230, 118, 0.85);
+    pointer-events: none;
+}
+#fbd-btn[aria-pressed="false"] #fbd-green-dot {
+    display: none;
+}
+#fbd-tooltip {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    left: 50%;
+    transform: translateX(-50%);
+    background-color: rgba(24, 24, 27, 0.96);
+    color: #efeff1;
+    font-family: ${fontFamily};
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    padding: 5px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.14s ease-in-out, visibility 0.14s;
+    z-index: 99999;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+}
+#fbd-wrapper:hover:not([data-popup-open="true"]) #fbd-tooltip {
+    opacity: 1;
+    visibility: visible;
+}` : `
+#fbd-wrapper {
     position: relative;
     display: inline-flex;
     align-items: center;
@@ -1057,7 +1185,7 @@ void main() {
     vertical-align: middle;
     height: 40px;
 }
-#yt-flashbang-defender-btn {
+#fbd-btn {
     position: relative;
     display: inline-flex;
     align-items: center;
@@ -1074,17 +1202,17 @@ void main() {
     box-sizing: border-box;
     transition: background-color 0.2s;
 }
-#yt-flashbang-defender-wrapper:hover #yt-flashbang-defender-btn {
+#fbd-wrapper:hover #fbd-btn {
     background-color: var(--yt-spec-button-chip-background-hover, var(--yt-sys-color-baseline--button-chip-background-hover, rgba(0, 0, 0, 0.1)));
 }
-html[dark] #yt-flashbang-defender-btn {
+html[dark] #fbd-btn {
     background-color: var(--yt-spec-badge-chip-background, var(--yt-sys-color-baseline--additive-background, rgba(255, 255, 255, 0.1)));
     color: var(--yt-spec-text-primary, var(--yt-sys-color-baseline--text-primary, #f1f1f1));
 }
-html[dark] #yt-flashbang-defender-wrapper:hover #yt-flashbang-defender-btn {
+html[dark] #fbd-wrapper:hover #fbd-btn {
     background-color: var(--yt-spec-button-chip-background-hover, var(--yt-sys-color-baseline--button-chip-background-hover, rgba(255, 255, 255, 0.2)));
 }
-#yt-fbd-green-dot {
+#fbd-green-dot {
     position: absolute;
     top: 6px;
     right: 6px;
@@ -1095,21 +1223,21 @@ html[dark] #yt-flashbang-defender-wrapper:hover #yt-flashbang-defender-btn {
     box-shadow: 0 0 3px rgba(0, 200, 83, 0.7);
     pointer-events: none;
 }
-html[dark] #yt-fbd-green-dot {
+html[dark] #fbd-green-dot {
     background-color: #00e676;
     box-shadow: 0 0 3px rgba(0, 230, 118, 0.7);
 }
-#yt-flashbang-defender-btn[aria-pressed="false"] #yt-fbd-green-dot {
+#fbd-btn[aria-pressed="false"] #fbd-green-dot {
     display: none;
 }
-#yt-flashbang-defender-tooltip {
+#fbd-tooltip {
     position: absolute;
     bottom: calc(100% + 10px);
     left: 50%;
     transform: translateX(-50%);
     background-color: rgba(97, 97, 97, 0.95);
     color: #ffffff;
-    font-family: "Roboto", "Arial", sans-serif;
+    font-family: ${fontFamily};
     font-size: 12px;
     line-height: 16px;
     font-weight: 400;
@@ -1123,43 +1251,57 @@ html[dark] #yt-fbd-green-dot {
     z-index: 99999;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 }
-#yt-flashbang-defender-wrapper:hover:not([data-popup-open="true"]) #yt-flashbang-defender-tooltip {
+#fbd-wrapper:hover:not([data-popup-open="true"]) #fbd-tooltip {
     opacity: 1;
     visibility: visible;
 }
-#yt-flashbang-defender-wrapper[data-layout="shorts"] {
+#fbd-wrapper[data-layout="shorts"] {
     margin: 0 0 16px 0;
     width: 48px;
     height: 48px;
     justify-content: center;
 }
-#yt-flashbang-defender-wrapper[data-layout="shorts"] #yt-flashbang-defender-btn {
+#fbd-wrapper[data-layout="shorts"] #fbd-btn {
     width: 48px;
     height: 48px;
     border-radius: 24px;
 }
-#yt-flashbang-defender-wrapper[data-layout="shorts"] #yt-fbd-green-dot {
+#fbd-wrapper[data-layout="shorts"] #fbd-green-dot {
     top: 8px;
     right: 8px;
     width: 6px;
     height: 6px;
 }
-#yt-flashbang-defender-wrapper[data-layout="shorts"] #yt-flashbang-defender-tooltip {
+#fbd-wrapper[data-layout="shorts"] #fbd-tooltip {
     top: calc(100% + 10px);
     bottom: auto;
-}
-#yt-flashbang-defender-popup {
+}`;
+
+        return `
+#fbd-webgl-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    ${canvasInitDim}
+    pointer-events: none;
+    display: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    contain: strict;
+}${buttonCSS}
+#fbd-popup {
     position: fixed;
     top: 0;
     left: 0;
-    width: 244px;
-    background-color: rgba(28, 28, 28, 0.98);
-    color: #ffffff;
-    font-family: "Roboto", "Arial", sans-serif;
+    width: 248px;
+    background-color: ${popupBg};
+    color: #efeff1;
+    font-family: ${fontFamily};
     border: 1px solid rgba(255, 255, 255, 0.15);
     border-radius: 12px;
     padding: 8px 6px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.72);
     z-index: 2147483647;
     display: none;
     flex-direction: column;
@@ -1167,13 +1309,13 @@ html[dark] #yt-fbd-green-dot {
     user-select: none;
     box-sizing: border-box;
 }
-.yt-fbd-popup-header {
+.fbd-popup-header {
     padding: 4px 10px 6px 10px;
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    color: rgba(255, 255, 255, 0.55);
+    color: rgba(239, 239, 241, 0.58);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     margin-bottom: 4px;
     display: flex;
@@ -1181,7 +1323,7 @@ html[dark] #yt-fbd-green-dot {
     justify-content: space-between;
     gap: 8px;
 }
-#yt-fbd-power-pill {
+.fbd-pill-btn {
     border: none;
     border-radius: 999px;
     padding: 2px 8px;
@@ -1191,19 +1333,25 @@ html[dark] #yt-fbd-green-dot {
     letter-spacing: 0.4px;
     cursor: pointer;
     background-color: rgba(255, 255, 255, 0.1);
-    color: rgba(255, 255, 255, 0.65);
+    color: rgba(239, 239, 241, 0.68);
     transition: background-color 0.15s ease, color 0.15s ease;
 }
-#yt-fbd-power-pill[aria-pressed="true"] {
+.fbd-pill-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+.fbd-pill-btn[aria-pressed="true"] {
     background-color: rgba(0, 230, 118, 0.18);
     color: #00e676;
 }
-.yt-fbd-mode-group {
+.fbd-pill-btn[aria-pressed="true"]:hover {
+    background-color: rgba(0, 230, 118, 0.26);
+}
+.fbd-mode-group {
     display: flex;
     flex-direction: column;
     gap: 2px;
 }
-.yt-fbd-popup-opt {
+.fbd-popup-opt {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1219,27 +1367,27 @@ html[dark] #yt-fbd-green-dot {
     transition: background-color 0.15s ease;
     box-sizing: border-box;
 }
-.yt-fbd-popup-opt[data-active="true"] {
+.fbd-popup-opt[data-active="true"] {
     background-color: rgba(255, 255, 255, 0.08);
 }
-.yt-fbd-popup-opt:hover {
+.fbd-popup-opt:hover {
     background-color: rgba(255, 255, 255, 0.12);
 }
-.yt-fbd-opt-text {
+.fbd-opt-text {
     display: flex;
     flex-direction: column;
     gap: 2px;
 }
-.yt-fbd-opt-title {
+.fbd-opt-title {
     font-size: 13px;
     font-weight: 500;
     color: #ffffff;
 }
-.yt-fbd-opt-desc {
+.fbd-opt-desc {
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.6);
+    color: rgba(239, 239, 241, 0.6);
 }
-.yt-fbd-opt-check {
+.fbd-opt-check {
     font-size: 14px;
     font-weight: 700;
     color: #00e676;
@@ -1247,10 +1395,10 @@ html[dark] #yt-fbd-green-dot {
     opacity: 0;
     transition: opacity 0.15s ease;
 }
-.yt-fbd-popup-opt[data-active="true"] .yt-fbd-opt-check {
+.fbd-popup-opt[data-active="true"] .fbd-opt-check {
     opacity: 1;
 }
-#yt-fbd-slider-container {
+#fbd-slider-container {
     margin-top: 6px;
     padding: 6px 10px 4px 10px;
     border-top: 1px solid rgba(255, 255, 255, 0.08);
@@ -1259,27 +1407,27 @@ html[dark] #yt-fbd-green-dot {
     gap: 4px;
     transition: opacity 0.2s ease;
 }
-#yt-fbd-slider-container[data-disabled="true"] {
+#fbd-slider-container[data-disabled="true"] {
     opacity: 0.4;
     pointer-events: none;
 }
-.yt-fbd-slider-header {
+.fbd-slider-header {
     display: flex;
     justify-content: space-between;
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.7);
+    color: rgba(239, 239, 241, 0.72);
 }
-#yt-fbd-slider-val {
+#fbd-slider-val {
     font-weight: 600;
     color: #00e676;
 }
-#yt-fbd-slider-input {
+#fbd-slider-input {
     width: 100%;
     margin: 4px 0 2px 0;
     accent-color: #00e676;
     cursor: pointer;
 }
-.yt-fbd-tabs {
+.fbd-tabs {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 4px;
@@ -1288,35 +1436,35 @@ html[dark] #yt-fbd-green-dot {
     background-color: rgba(255, 255, 255, 0.06);
     border-radius: 8px;
 }
-.yt-fbd-tab {
+.fbd-tab {
     border: none;
     border-radius: 6px;
     padding: 5px 8px;
     background: transparent;
-    color: rgba(255, 255, 255, 0.65);
+    color: rgba(239, 239, 241, 0.65);
     font-family: inherit;
     font-size: 11px;
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.15s ease, color 0.15s ease;
 }
-.yt-fbd-tab:hover {
+.fbd-tab:hover {
     color: #ffffff;
 }
-.yt-fbd-tab[aria-selected="true"] {
+.fbd-tab[aria-selected="true"] {
     background-color: rgba(255, 255, 255, 0.14);
     color: #ffffff;
 }
-.yt-fbd-tab-panel[hidden] {
+.fbd-tab-panel[hidden] {
     display: none;
 }
-.yt-fbd-adv-section {
+.fbd-adv-section {
     padding: 4px 10px 6px 10px;
     display: flex;
     flex-direction: column;
     gap: 6px;
 }
-.yt-fbd-adv-header {
+.fbd-adv-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1324,23 +1472,23 @@ html[dark] #yt-fbd-green-dot {
     font-weight: 500;
     color: #ffffff;
 }
-#yt-fbd-grid-val {
+#fbd-grid-val {
     font-size: 11px;
     font-weight: 600;
     color: #00e676;
 }
-.yt-fbd-adv-desc {
+.fbd-adv-desc {
     font-size: 11px;
     line-height: 1.35;
-    color: rgba(255, 255, 255, 0.6);
+    color: rgba(239, 239, 241, 0.6);
 }
-.yt-fbd-grid-group {
+.fbd-grid-group {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 5px;
     margin-top: 2px;
 }
-.yt-fbd-grid-btn {
+.fbd-grid-btn {
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1350,36 +1498,82 @@ html[dark] #yt-fbd-green-dot {
     border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.12);
     background-color: rgba(255, 255, 255, 0.04);
-    color: rgba(255, 255, 255, 0.85);
+    color: rgba(239, 239, 241, 0.85);
     font-family: inherit;
     cursor: pointer;
     transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
-.yt-fbd-grid-btn:hover {
+.fbd-grid-btn:hover {
     background-color: rgba(255, 255, 255, 0.1);
 }
-.yt-fbd-grid-btn[aria-checked="true"] {
+.fbd-grid-btn[aria-checked="true"] {
     background-color: rgba(0, 230, 118, 0.16);
     border-color: rgba(0, 230, 118, 0.55);
     color: #00e676;
 }
-.yt-fbd-grid-btn-title {
+.fbd-grid-btn-title {
     font-size: 12px;
     font-weight: 600;
 }
-.yt-fbd-grid-btn-sub {
+.fbd-grid-btn-sub {
     font-size: 10px;
-    color: rgba(255, 255, 255, 0.55);
+    color: rgba(239, 239, 241, 0.55);
 }
-.yt-fbd-grid-btn[aria-checked="true"] .yt-fbd-grid-btn-sub {
+.fbd-grid-btn[aria-checked="true"] .fbd-grid-btn-sub {
     color: rgba(0, 230, 118, 0.85);
 }
-#yt-fbd-grid-meta {
+#fbd-grid-meta {
     font-size: 10.5px;
     line-height: 1.35;
-    color: rgba(255, 255, 255, 0.5);
+    color: rgba(239, 239, 241, 0.5);
     padding-top: 2px;
+}
+.fbd-platform-section {
+    margin-top: 4px;
+    padding: 8px 10px 4px 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.fbd-platform-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.fbd-platform-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: rgba(239, 239, 241, 0.88);
+}
+.fbd-platform-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.fbd-platform-badge {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background-color: rgba(255, 255, 255, 0.09);
+    color: rgba(239, 239, 241, 0.6);
+}
+.fbd-platform-hint {
+    font-size: 10px;
+    line-height: 1.35;
+    color: rgba(239, 239, 241, 0.48);
 }`;
+    }
+
+    function ensureStyles() {
+        if (styleEl && styleEl.isConnected) return;
+        document.getElementById("fbd-styles")?.remove();
+        styleEl = document.createElement("style");
+        styleEl.id = "fbd-styles";
+        styleEl.textContent = buildPlatformCSS();
         (document.head || document.documentElement).appendChild(styleEl);
     }
 
@@ -1389,7 +1583,7 @@ html[dark] #yt-fbd-green-dot {
 
         ensureStyles();
         glCanvas = document.createElement("canvas");
-        glCanvas.id = "yt-fbd-webgl-canvas";
+        glCanvas.id = "fbd-webgl-canvas";
         glCanvas.setAttribute("aria-hidden", "true");
 
         glCanvas.addEventListener("webglcontextlost", onContextLost, false);
@@ -1497,40 +1691,60 @@ html[dark] #yt-fbd-green-dot {
         if (!isEnabled || currentMode !== "auto" || webglFailed || isContextLost) return false;
         if (!attachCanvasToVideo(activeVideo)) return false;
 
-        // Zero-reflow fast path: YouTube sets inline px geometry directly on video.style
         const st = activeVideo.style;
         let cssW = parsePx(st.width);
         let cssH = parsePx(st.height);
-        let left = parsePx(st.left);
-        let top = parsePx(st.top);
+        let leftPx = parsePx(st.left);
+        let topPx = parsePx(st.top);
 
-        if (!(cssW > 0 && cssH > 0)) {
+        let cssWStr;
+        let cssHStr;
+        let leftStr;
+        let topStr;
+
+        if (cssW > 0 && cssH > 0) {
+            // Zero-reflow fast path (YouTube inline px geometry on video.style)
+            cssWStr = cssW + "px";
+            cssHStr = cssH + "px";
+            leftStr = (Number.isNaN(leftPx) ? activeVideo.offsetLeft : leftPx) + "px";
+            topStr = (Number.isNaN(topPx) ? activeVideo.offsetTop : topPx) + "px";
+        } else if (IS_TWITCH) {
+            // Standard Twitch path: .video-player video fills container via CSS width:100%; height:100%
+            const rect = activeVideo.getBoundingClientRect();
+            cssW = rect.width;
+            cssH = rect.height;
+            if (cssW <= 0 || cssH <= 0) return false;
+            cssWStr = "100%";
+            cssHStr = "100%";
+            leftStr = activeVideo.offsetLeft ? (activeVideo.offsetLeft + "px") : "0px";
+            topStr = activeVideo.offsetTop ? (activeVideo.offsetTop + "px") : "0px";
+        } else {
             cssW = activeVideo.offsetWidth;
             cssH = activeVideo.offsetHeight;
             if (cssW <= 0 || cssH <= 0) return false;
-            left = activeVideo.offsetLeft;
-            top = activeVideo.offsetTop;
-        } else if (Number.isNaN(left) || Number.isNaN(top)) {
-            left = activeVideo.offsetLeft;
-            top = activeVideo.offsetTop;
+            cssWStr = cssW + "px";
+            cssHStr = cssH + "px";
+            leftStr = activeVideo.offsetLeft + "px";
+            topStr = activeVideo.offsetTop + "px";
         }
+
         const vTransform = st.transform || "";
 
-        if (left !== cachedLeft) {
-            glCanvas.style.left = left + "px";
-            cachedLeft = left;
+        if (leftStr !== cachedLeftStr) {
+            glCanvas.style.left = leftStr;
+            cachedLeftStr = leftStr;
         }
-        if (top !== cachedTop) {
-            glCanvas.style.top = top + "px";
-            cachedTop = top;
+        if (topStr !== cachedTopStr) {
+            glCanvas.style.top = topStr;
+            cachedTopStr = topStr;
         }
-        if (cssW !== cachedCssW) {
-            glCanvas.style.width = cssW + "px";
-            cachedCssW = cssW;
+        if (cssWStr !== cachedCssWStr) {
+            glCanvas.style.width = cssWStr;
+            cachedCssWStr = cssWStr;
         }
-        if (cssH !== cachedCssH) {
-            glCanvas.style.height = cssH + "px";
-            cachedCssH = cssH;
+        if (cssHStr !== cachedCssHStr) {
+            glCanvas.style.height = cssHStr;
+            cachedCssHStr = cssHStr;
         }
         if (vTransform !== cachedTransform) {
             glCanvas.style.transform = vTransform;
@@ -1564,7 +1778,7 @@ html[dark] #yt-fbd-green-dot {
             const boxAR = cssW / cssH;
             if (Math.abs(vidAR - boxAR) > 0.01) {
                 if (!cachedObjectFit) {
-                    cachedObjectFit = getComputedStyle(activeVideo).objectFit || "fill";
+                    cachedObjectFit = getComputedStyle(activeVideo).objectFit || (IS_TWITCH ? "contain" : "fill");
                 }
                 if (cachedObjectFit === "cover") {
                     if (vidAR > boxAR) {
@@ -1642,7 +1856,7 @@ html[dark] #yt-fbd-green-dot {
     }
 
     function renderFrame(video, allowWhenPaused, now) {
-        if (!isEnabled || currentMode !== "auto" || video !== activeVideo || webglFailed || isContextLost) {
+        if (!isRuntimeActive || !isEnabled || currentMode !== "auto" || video !== activeVideo || webglFailed || isContextLost) {
             return false;
         }
         if (!video.isConnected) return false;
@@ -1742,52 +1956,193 @@ html[dark] #yt-fbd-green-dot {
         }
     }
 
-    // --- Video Binding & Event-Driven Frame Scheduling ---
-    function isWatchPage() {
-        return location.pathname === "/watch";
-    }
-
-    function isShortsPage() {
-        return location.pathname.startsWith("/shorts/");
-    }
-
-    function isButtonPage() {
-        return isWatchPage() || isShortsPage();
-    }
-
+    // --- Platform-Specific Video & Button Adapters ---
     function isVideoVisibleInDom(v) {
         return Boolean(v && v.isConnected && !v.closest("[hidden]"));
     }
 
-    function findVisibleVideoById(id) {
+    // YouTube helpers
+    function isYouTubeWatchPage() {
+        return location.pathname === "/watch";
+    }
+
+    function isYouTubeShortsPage() {
+        return location.pathname.startsWith("/shorts/");
+    }
+
+    function findYouTubeVisibleVideoById(id) {
         const root = document.getElementById(id);
         if (!root) return null;
         const v = root.querySelector("video.html5-main-video");
         return isVideoVisibleInDom(v) ? v : null;
     }
 
-    function getMainVideo() {
-        if (isShortsPage()) {
-            const sv = findVisibleVideoById("shorts-player");
+    function getYouTubeMainVideo() {
+        if (isYouTubeShortsPage()) {
+            const sv = findYouTubeVisibleVideoById("shorts-player");
             if (sv) return sv;
             const activeShortV = document.querySelector("ytd-reel-video-renderer[is-active] video.html5-main-video");
             if (isVideoVisibleInDom(activeShortV)) return activeShortV;
             const mini = document.querySelector("ytd-miniplayer[active] video.html5-main-video");
             if (isVideoVisibleInDom(mini)) return mini;
-            return findVisibleVideoById("movie_player");
+            return findYouTubeVisibleVideoById("movie_player");
         }
 
-        const mp = findVisibleVideoById("movie_player");
+        const mp = findYouTubeVisibleVideoById("movie_player");
         if (mp) return mp;
-        if (isWatchPage()) {
+        if (isYouTubeWatchPage()) {
             const watchV = document.querySelector("ytd-watch-flexy:not([hidden]) #movie_player video.html5-main-video");
             if (isVideoVisibleInDom(watchV)) return watchV;
         }
         const mini = document.querySelector("ytd-miniplayer[active] video.html5-main-video");
         if (isVideoVisibleInDom(mini)) return mini;
-        return findVisibleVideoById("shorts-player");
+        return findYouTubeVisibleVideoById("shorts-player");
     }
 
+    function findYouTubeWatchAnchor() {
+        const topBar = document.getElementById("top-level-buttons-computed");
+        if (topBar && !topBar.closest("[hidden]")) {
+            const seg = topBar.querySelector(
+                "segmented-like-dislike-button-view-model, ytd-segmented-like-dislike-button-renderer"
+            );
+            if (seg) return seg;
+        }
+        return document.querySelector(
+            "ytd-watch-metadata segmented-like-dislike-button-view-model, " +
+            "ytd-watch-metadata ytd-segmented-like-dislike-button-renderer, " +
+            "ytd-watch-flexy:not([hidden]) segmented-like-dislike-button-view-model, " +
+            "ytd-watch-flexy:not([hidden]) ytd-segmented-like-dislike-button-renderer"
+        );
+    }
+
+    function findYouTubeShortsAnchor() {
+        const selectors = [
+            "ytd-reel-video-renderer[is-active] reel-action-bar-view-model > button-view-model",
+            "ytd-reel-video-renderer[is-active] #actions #comments-button",
+            "ytd-shorts:not([hidden]) reel-action-bar-view-model > button-view-model",
+            "ytd-shorts:not([hidden]) #actions #comments-button",
+            "ytd-shorts:not([hidden]) reel-action-bar-view-model > like-button-view-model",
+            "ytd-shorts:not([hidden]) #actions #like-button"
+        ];
+        for (let i = 0; i < selectors.length; i++) {
+            const el = document.querySelector(selectors[i]);
+            if (el && el.isConnected && !el.closest("[hidden]") && el.parentElement) {
+                return el;
+            }
+        }
+        return null;
+    }
+
+    // Twitch helpers
+    function isTwitchPlayerVideo(v) {
+        if (!isVideoVisibleInDom(v)) return false;
+        return Boolean(v.closest('[data-a-target="video-ref"], .video-player__container, .video-player'));
+    }
+
+    function getTwitchMainVideo() {
+        const candidates = document.querySelectorAll('[data-a-target="video-ref"] video, .video-player video');
+        let best = null;
+        let bestScore = -1;
+
+        for (let i = 0; i < candidates.length; i++) {
+            const v = candidates[i];
+            if (!isVideoVisibleInDom(v)) continue;
+
+            const area = v.offsetWidth * v.offsetHeight;
+            let score = area;
+            if (v.closest('[data-a-target="video-ref"]')) score += 1e9;
+            if (!v.paused && v.readyState >= 2) score += 1e8;
+            if (area > 0) score += 1e7;
+
+            if (score > bestScore) {
+                bestScore = score;
+                best = v;
+            }
+        }
+        return best;
+    }
+
+    function findTwitchRightControlsGroup() {
+        // Scope to the active video's [data-a-target="video-ref"] first to avoid Twitch's hidden 0x0 duplicate control bar
+        if (activeVideo && activeVideo.isConnected) {
+            const ref = activeVideo.closest('[data-a-target="video-ref"]');
+            if (ref) {
+                const rc = ref.querySelector(".player-controls__right-control-group");
+                if (rc && rc.isConnected && !rc.closest("[hidden]")) return rc;
+            }
+            const vp = activeVideo.closest(".video-player__container, .video-player");
+            if (vp) {
+                const groups = vp.querySelectorAll(".player-controls__right-control-group");
+                for (let i = 0; i < groups.length; i++) {
+                    const g = groups[i];
+                    if (g.isConnected && !g.closest("[hidden]") && (g.offsetWidth > 0 || g.offsetHeight > 0)) {
+                        return g;
+                    }
+                }
+            }
+        }
+
+        const refGroups = document.querySelectorAll('[data-a-target="video-ref"] .player-controls__right-control-group');
+        for (let i = 0; i < refGroups.length; i++) {
+            const g = refGroups[i];
+            if (g.isConnected && !g.closest("[hidden]")) return g;
+        }
+
+        const allGroups = document.querySelectorAll(".player-controls__right-control-group");
+        for (let i = 0; i < allGroups.length; i++) {
+            const g = allGroups[i];
+            if (g.isConnected && !g.closest("[hidden]") && (g.offsetWidth > 0 || g.offsetHeight > 0)) {
+                return g;
+            }
+        }
+        return null;
+    }
+
+    // Unified adapter calls
+    function isButtonPage() {
+        return IS_TWITCH ? true : (isYouTubeWatchPage() || isYouTubeShortsPage());
+    }
+
+    function getMainVideo() {
+        return IS_TWITCH ? getTwitchMainVideo() : getYouTubeMainVideo();
+    }
+
+    function findButtonTarget() {
+        if (IS_TWITCH) {
+            const group = findTwitchRightControlsGroup();
+            return group ? { parent: group, mode: "prepend", layout: "twitch" } : null;
+        }
+        if (isYouTubeWatchPage()) {
+            const seg = findYouTubeWatchAnchor();
+            return (seg && seg.parentElement)
+                ? { parent: seg.parentElement, anchor: seg, mode: "after", layout: "watch" }
+                : null;
+        }
+        if (isYouTubeShortsPage()) {
+            const comments = findYouTubeShortsAnchor();
+            return (comments && comments.parentElement)
+                ? { parent: comments.parentElement, anchor: comments, mode: "after", layout: "shorts" }
+                : null;
+        }
+        return null;
+    }
+
+    function placeWrapperAtTarget(target) {
+        if (!wrapperEl || !target || !target.parent) return;
+        if (target.layout && wrapperEl.dataset.layout !== target.layout) {
+            wrapperEl.dataset.layout = target.layout;
+        }
+        if (target.mode === "prepend") {
+            // Avoid fighting extensions (e.g. 7TV) over sibling order once already inside right control group
+            if (!wrapperEl.isConnected || wrapperEl.parentElement !== target.parent) {
+                target.parent.prepend(wrapperEl);
+            }
+        } else if (target.anchor && wrapperEl.previousElementSibling !== target.anchor) {
+            target.anchor.after(wrapperEl);
+        }
+    }
+
+    // --- Video Binding & Event-Driven Frame Scheduling ---
     function clearVideoFilter(video) {
         if (!video) return;
         video.style.filter = "";
@@ -1811,7 +2166,7 @@ html[dark] #yt-fbd-green-dot {
     function onFrameCallback(now, metadata) {
         frameHandle = null;
         const video = activeVideo;
-        if (!video) return;
+        if (!video || !isRuntimeActive) return;
 
         // Deduplicate identical video frames (critical for rAF fallback on 24/30fps video @ 60-240Hz)
         if (metadata) {
@@ -1839,6 +2194,7 @@ html[dark] #yt-fbd-green-dot {
 
     function scheduleNextFrame(video) {
         if (
+            !isRuntimeActive ||
             !isEnabled ||
             currentMode !== "auto" ||
             video !== activeVideo ||
@@ -1882,6 +2238,7 @@ html[dark] #yt-fbd-green-dot {
         lastFrameTime = 0;
         lastPresentedFrames = -1;
         lastVideoTime = -1;
+        lastVideoSrc = "";
         cancelFrameLoop();
         deactivateOverlayVisibility(true);
     }
@@ -1897,6 +2254,14 @@ html[dark] #yt-fbd-green-dot {
     }
 
     function onVideoLoadedData() {
+        if (activeVideo) {
+            const curSrc = activeVideo.currentSrc || activeVideo.src || "";
+            if (curSrc && curSrc !== lastVideoSrc) {
+                lastVideoSrc = curSrc;
+                webglFailed = false;
+                needsStateReset = true;
+            }
+        }
         if (isButtonPage() && (!wrapperEl || !wrapperEl.isConnected || wrapperEl.closest("[hidden]"))) {
             ensureMountedWithRetry(6, 100);
         }
@@ -1957,10 +2322,10 @@ html[dark] #yt-fbd-green-dot {
 
     function resetLayoutCaches() {
         layoutDirty = true;
-        cachedCssW = 0;
-        cachedCssH = 0;
-        cachedLeft = NaN;
-        cachedTop = NaN;
+        cachedCssWStr = "";
+        cachedCssHStr = "";
+        cachedLeftStr = "";
+        cachedTopStr = "";
         cachedTransform = "";
         cachedObjectFit = "";
         cachedVideoW = 0;
@@ -1970,6 +2335,36 @@ html[dark] #yt-fbd-green-dot {
         lastInlineL = "";
         lastInlineT = "";
         lastInlineTransform = "";
+    }
+
+    function disconnectVideoRefObserver() {
+        videoRefSyncQueued = false;
+        if (videoRefObserver) {
+            try { videoRefObserver.disconnect(); } catch { }
+            videoRefObserver = null;
+            observedVideoRef = null;
+        }
+    }
+
+    function observeVideoRef(video) {
+        if (!IS_TWITCH) return;
+        const ref = video && (video.closest('[data-a-target="video-ref"]') || video.parentElement);
+        if (!ref || ref === observedVideoRef) return;
+        disconnectVideoRefObserver();
+        observedVideoRef = ref;
+        // Shallow direct-child observer on Twitch video-ref (0 mutations during live playback & hover)
+        videoRefObserver = new MutationObserver(() => {
+            if (!isRuntimeActive || videoRefSyncQueued) return;
+            videoRefSyncQueued = true;
+            queueMicrotask(() => {
+                videoRefSyncQueued = false;
+                if (!isRuntimeActive) return;
+                if (!activeVideo || !activeVideo.isConnected || !wrapperEl || !wrapperEl.isConnected) {
+                    ensureMountedWithRetry(8, 120);
+                }
+            });
+        });
+        videoRefObserver.observe(ref, { childList: true });
     }
 
     function unbindVideo() {
@@ -1997,14 +2392,17 @@ html[dark] #yt-fbd-green-dot {
             try { videoStyleObserver.disconnect(); } catch { }
             videoStyleObserver = null;
         }
+        disconnectVideoRefObserver();
         activeVideo = null;
         videoSupportsVfc = false;
         webglFailed = false;
         isIntersecting = true;
+        lastVideoSrc = "";
         resetLayoutCaches();
     }
 
     function bindVideo() {
+        if (!isRuntimeActive) return;
         const video = getMainVideo();
         if (!video) {
             if (activeVideo && !isVideoVisibleInDom(activeVideo)) {
@@ -2014,6 +2412,7 @@ html[dark] #yt-fbd-green-dot {
         }
 
         if (video === activeVideo) {
+            observeVideoRef(video);
             if (isEnabled && currentMode === "manual") {
                 video.style.filter = "brightness(" + manualGain.toFixed(3) + ")";
             } else if (isEnabled && currentMode === "auto" && frameHandle === null && !webglFailed && !isContextLost) {
@@ -2030,6 +2429,7 @@ html[dark] #yt-fbd-green-dot {
         lastFrameTime = 0;
         lastPresentedFrames = -1;
         lastVideoTime = -1;
+        lastVideoSrc = video.currentSrc || video.src || "";
 
         const s = video.style;
         lastInlineW = s.width;
@@ -2047,6 +2447,8 @@ html[dark] #yt-fbd-green-dot {
         video.addEventListener("loadeddata", onVideoLoadedData);
         video.addEventListener("resize", markLayoutDirty);
 
+        observeVideoRef(video);
+
         try {
             videoIntersectionObserver = new IntersectionObserver((entries) => {
                 if (!entries.length) return;
@@ -2055,7 +2457,7 @@ html[dark] #yt-fbd-green-dot {
                 isIntersecting = next;
                 if (isIntersecting) {
                     lastFrameTime = 0;
-                    if (isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
+                    if (isRuntimeActive && isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
                         if (activeVideo.paused && layoutDirty && hasRenderedFrame) {
                             syncCanvasLayout();
                         } else {
@@ -2178,6 +2580,15 @@ html[dark] #yt-fbd-green-dot {
             const suffix = isAuto ? "" : " • Auto mode only";
             gridMetaEl.textContent = `Cell area: ${cov1080}% @ 1080p • ${cov4k}% @ 4K${suffix}`;
         }
+
+        for (let i = 0; i < PLATFORM_LIST.length; i++) {
+            const p = PLATFORM_LIST[i];
+            const pill = platformPills[p.id];
+            if (!pill) continue;
+            const enabled = getPlatformSiteEnabled(p.id);
+            pill.textContent = enabled ? "ON" : "OFF";
+            pill.setAttribute("aria-pressed", enabled ? "true" : "false");
+        }
     }
 
     function syncAllUI() {
@@ -2185,34 +2596,46 @@ html[dark] #yt-fbd-green-dot {
         if (popupEl) updatePopupUI();
     }
 
+    function getPopupHost() {
+        return document.fullscreenElement || document.body || document.documentElement;
+    }
+
     function createOrGetPopup() {
+        const host = getPopupHost();
         if (popupEl && popupEl.isConnected) {
+            if (popupEl.parentElement !== host) {
+                host.appendChild(popupEl);
+            }
             updatePopupUI();
             return popupEl;
         }
 
         ensureStyles();
-        document.getElementById("yt-flashbang-defender-popup")?.remove();
+        document.getElementById("fbd-popup")?.remove();
 
         const popup = document.createElement("div");
-        popup.id = "yt-flashbang-defender-popup";
+        popup.id = "fbd-popup";
         popup.setAttribute("role", "dialog");
         popup.setAttribute("aria-label", "Flashbang Defender Settings");
 
+        // Keep clicks/double-clicks inside popup from bubbling to player overlay (pause/fullscreen)
         popup.addEventListener("click", (e) => e.stopPropagation());
+        popup.addEventListener("dblclick", (e) => e.stopPropagation());
+        popup.addEventListener("mousedown", (e) => e.stopPropagation());
         popup.addEventListener("contextmenu", (e) => {
             e.preventDefault();
             e.stopPropagation();
         });
 
         const header = document.createElement("div");
-        header.className = "yt-fbd-popup-header";
+        header.className = "fbd-popup-header";
 
         const headerTitle = document.createElement("span");
         headerTitle.textContent = "Flashbang Defender";
 
         powerPillEl = document.createElement("button");
-        powerPillEl.id = "yt-fbd-power-pill";
+        powerPillEl.id = "fbd-power-pill";
+        powerPillEl.className = "fbd-pill-btn";
         powerPillEl.type = "button";
         powerPillEl.setAttribute("aria-label", "Toggle Flashbang Defender");
         powerPillEl.addEventListener("click", () => {
@@ -2227,7 +2650,7 @@ html[dark] #yt-fbd-green-dot {
         popup.appendChild(header);
 
         const tabBar = document.createElement("div");
-        tabBar.className = "yt-fbd-tabs";
+        tabBar.className = "fbd-tabs";
         tabBar.setAttribute("role", "tablist");
 
         function switchPopupTab(nextTab) {
@@ -2241,14 +2664,14 @@ html[dark] #yt-fbd-green-dot {
 
         tabGeneralEl = document.createElement("button");
         tabGeneralEl.type = "button";
-        tabGeneralEl.className = "yt-fbd-tab";
+        tabGeneralEl.className = "fbd-tab";
         tabGeneralEl.setAttribute("role", "tab");
         tabGeneralEl.textContent = "General";
         tabGeneralEl.addEventListener("click", () => switchPopupTab("general"));
 
         tabAdvancedEl = document.createElement("button");
         tabAdvancedEl.type = "button";
-        tabAdvancedEl.className = "yt-fbd-tab";
+        tabAdvancedEl.className = "fbd-tab";
         tabAdvancedEl.setAttribute("role", "tab");
         tabAdvancedEl.textContent = "Advanced";
         tabAdvancedEl.addEventListener("click", () => switchPopupTab("advanced"));
@@ -2257,36 +2680,36 @@ html[dark] #yt-fbd-green-dot {
         popup.appendChild(tabBar);
 
         panelGeneralEl = document.createElement("div");
-        panelGeneralEl.className = "yt-fbd-tab-panel";
+        panelGeneralEl.className = "fbd-tab-panel";
         panelGeneralEl.setAttribute("role", "tabpanel");
 
         const modeGroup = document.createElement("div");
-        modeGroup.className = "yt-fbd-mode-group";
+        modeGroup.className = "fbd-mode-group";
         modeGroup.setAttribute("role", "menu");
 
         function createOption(modeKey, titleText, descText) {
             const item = document.createElement("button");
             item.type = "button";
-            item.className = "yt-fbd-popup-opt";
+            item.className = "fbd-popup-opt";
             item.dataset.mode = modeKey;
             item.setAttribute("role", "menuitemradio");
 
             const textCol = document.createElement("span");
-            textCol.className = "yt-fbd-opt-text";
+            textCol.className = "fbd-opt-text";
 
             const title = document.createElement("span");
-            title.className = "yt-fbd-opt-title";
+            title.className = "fbd-opt-title";
             title.textContent = titleText;
 
             const desc = document.createElement("span");
-            desc.className = "yt-fbd-opt-desc";
+            desc.className = "fbd-opt-desc";
             desc.textContent = descText;
 
             textCol.append(title, desc);
             item.appendChild(textCol);
 
             const check = document.createElement("span");
-            check.className = "yt-fbd-opt-check";
+            check.className = "fbd-opt-check";
             check.setAttribute("aria-hidden", "true");
             check.textContent = "✓";
             item.appendChild(check);
@@ -2312,23 +2735,23 @@ html[dark] #yt-fbd-green-dot {
         panelGeneralEl.appendChild(modeGroup);
 
         sliderContEl = document.createElement("div");
-        sliderContEl.id = "yt-fbd-slider-container";
+        sliderContEl.id = "fbd-slider-container";
 
         const sliderHeader = document.createElement("div");
-        sliderHeader.className = "yt-fbd-slider-header";
+        sliderHeader.className = "fbd-slider-header";
 
         sliderLabelEl = document.createElement("label");
-        sliderLabelEl.htmlFor = "yt-fbd-slider-input";
+        sliderLabelEl.htmlFor = "fbd-slider-input";
         sliderLabelEl.textContent = "Auto Sensitivity";
 
         sliderValEl = document.createElement("span");
-        sliderValEl.id = "yt-fbd-slider-val";
+        sliderValEl.id = "fbd-slider-val";
 
         sliderHeader.append(sliderLabelEl, sliderValEl);
         sliderContEl.appendChild(sliderHeader);
 
         sliderInputEl = document.createElement("input");
-        sliderInputEl.id = "yt-fbd-slider-input";
+        sliderInputEl.id = "fbd-slider-input";
         sliderInputEl.type = "range";
         sliderInputEl.min = "0";
         sliderInputEl.max = "100";
@@ -2379,30 +2802,30 @@ html[dark] #yt-fbd-green-dot {
         popup.appendChild(panelGeneralEl);
 
         panelAdvancedEl = document.createElement("div");
-        panelAdvancedEl.className = "yt-fbd-tab-panel";
+        panelAdvancedEl.className = "fbd-tab-panel";
         panelAdvancedEl.setAttribute("role", "tabpanel");
         panelAdvancedEl.hidden = true;
 
         const advSection = document.createElement("div");
-        advSection.className = "yt-fbd-adv-section";
+        advSection.className = "fbd-adv-section";
 
         const advHeader = document.createElement("div");
-        advHeader.className = "yt-fbd-adv-header";
+        advHeader.className = "fbd-adv-header";
 
         const advTitle = document.createElement("span");
         advTitle.textContent = "Pass 1 Grid";
 
         gridValEl = document.createElement("span");
-        gridValEl.id = "yt-fbd-grid-val";
+        gridValEl.id = "fbd-grid-val";
 
         advHeader.append(advTitle, gridValEl);
 
         const advDesc = document.createElement("div");
-        advDesc.className = "yt-fbd-adv-desc";
+        advDesc.className = "fbd-adv-desc";
         advDesc.textContent = "Stratified bilinear taps per 32×18 cell. Higher grids reduce jitter on scrolling text, thin white panels, and HUDs.";
 
         const gridGroup = document.createElement("div");
-        gridGroup.className = "yt-fbd-grid-group";
+        gridGroup.className = "fbd-grid-group";
         gridGroup.setAttribute("role", "radiogroup");
         gridGroup.setAttribute("aria-label", "Pass 1 sampling grid");
 
@@ -2417,16 +2840,16 @@ html[dark] #yt-fbd-green-dot {
             const preset = gridPresets[i];
             const gBtn = document.createElement("button");
             gBtn.type = "button";
-            gBtn.className = "yt-fbd-grid-btn";
+            gBtn.className = "fbd-grid-btn";
             gBtn.dataset.grid = String(preset.grid);
             gBtn.setAttribute("role", "radio");
 
             const gTitle = document.createElement("span");
-            gTitle.className = "yt-fbd-grid-btn-title";
+            gTitle.className = "fbd-grid-btn-title";
             gTitle.textContent = preset.title;
 
             const gSub = document.createElement("span");
-            gSub.className = "yt-fbd-grid-btn-sub";
+            gSub.className = "fbd-grid-btn-sub";
             gSub.textContent = preset.sub;
 
             gBtn.append(gTitle, gSub);
@@ -2442,31 +2865,96 @@ html[dark] #yt-fbd-green-dot {
         }
 
         gridMetaEl = document.createElement("div");
-        gridMetaEl.id = "yt-fbd-grid-meta";
+        gridMetaEl.id = "fbd-grid-meta";
 
         advSection.append(advHeader, advDesc, gridGroup, gridMetaEl);
         panelAdvancedEl.appendChild(advSection);
+
+        // Per-platform master enable/disable toggles
+        const platformSection = document.createElement("div");
+        platformSection.className = "fbd-platform-section";
+
+        const platformHeader = document.createElement("div");
+        platformHeader.className = "fbd-adv-header";
+        const platformHeaderTitle = document.createElement("span");
+        platformHeaderTitle.textContent = "Platforms";
+        platformHeader.appendChild(platformHeaderTitle);
+
+        const platformList = document.createElement("div");
+        platformList.className = "fbd-platform-list";
+        platformPills = Object.create(null);
+
+        for (let i = 0; i < PLATFORM_LIST.length; i++) {
+            const p = PLATFORM_LIST[i];
+            const row = document.createElement("div");
+            row.className = "fbd-platform-row";
+
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "fbd-platform-name";
+            const nameText = document.createElement("span");
+            nameText.textContent = p.label;
+            nameSpan.appendChild(nameText);
+
+            if (p.id === PLATFORM) {
+                const badge = document.createElement("span");
+                badge.className = "fbd-platform-badge";
+                badge.textContent = "current";
+                nameSpan.appendChild(badge);
+            }
+
+            const pill = document.createElement("button");
+            pill.type = "button";
+            pill.className = "fbd-pill-btn";
+            pill.dataset.platform = p.id;
+            pill.setAttribute("aria-label", `Enable Flashbang Defender on ${p.label}`);
+            pill.addEventListener("click", () => {
+                setPlatformSiteEnabled(p.id, !getPlatformSiteEnabled(p.id));
+            });
+
+            platformPills[p.id] = pill;
+            row.append(nameSpan, pill);
+            platformList.appendChild(row);
+        }
+
+        const platformHint = document.createElement("div");
+        platformHint.className = "fbd-platform-hint";
+        platformHint.textContent = "Disabled platforms unload completely. Re-enable anytime via the userscript menu.";
+
+        platformSection.append(platformHeader, platformList, platformHint);
+        panelAdvancedEl.appendChild(platformSection);
+
         popup.appendChild(panelAdvancedEl);
 
-        document.body.appendChild(popup);
+        host.appendChild(popup);
         popupEl = popup;
         updatePopupUI();
         return popup;
     }
 
     function positionPopup(popup, btn) {
-        const margin = 8;
+        const margin = IS_TWITCH ? 10 : 8;
         popup.style.visibility = "hidden";
         popup.style.display = "flex";
 
         const rect = btn.getBoundingClientRect();
-        const popupW = popup.offsetWidth || 244;
+        const popupW = popup.offsetWidth || 248;
         const popupH = popup.offsetHeight || 190;
 
-        let top = rect.bottom + margin;
-        if (top + popupH > window.innerHeight - margin && rect.top - popupH - margin >= margin) {
+        let top;
+        if (IS_TWITCH) {
+            // Open upward above the Twitch player control bar when space allows
             top = rect.top - popupH - margin;
+            if (top < margin && rect.bottom + margin + popupH <= window.innerHeight - margin) {
+                top = rect.bottom + margin;
+            }
+        } else {
+            // Open below the YouTube action bar button when space allows, flip above if near bottom
+            top = rect.bottom + margin;
+            if (top + popupH > window.innerHeight - margin && rect.top - popupH - margin >= margin) {
+                top = rect.top - popupH - margin;
+            }
         }
+        top = Math.max(margin, Math.min(window.innerHeight - popupH - margin, top));
 
         let left = rect.left + (rect.width - popupW) / 2;
         left = Math.max(margin, Math.min(window.innerWidth - popupW - margin, left));
@@ -2493,6 +2981,11 @@ html[dark] #yt-fbd-green-dot {
 
     function onPopupScroll(e) {
         if (popupEl && popupEl.contains(e.target)) return;
+        // Ignore unrelated scrollable panes (Twitch chat / YouTube live chat); only dismiss if the button's scroll ancestor moved
+        const target = e.target;
+        if (target !== document && target !== window && !(btnEl && target instanceof Node && target.contains(btnEl))) {
+            return;
+        }
         closePopup(false);
     }
 
@@ -2509,7 +3002,7 @@ html[dark] #yt-fbd-green-dot {
     }
 
     function openPopup() {
-        if (!btnEl) return;
+        if (!btnEl || !isRuntimeActive) return;
         const popup = createOrGetPopup();
         positionPopup(popup, btnEl);
         isPopupOpen = true;
@@ -2544,110 +3037,54 @@ html[dark] #yt-fbd-green-dot {
         if (isPopupOpen) closePopup(false);
     }
 
-    // --- Watch & Shorts Page Button Mounting ---
-    function findWatchLikeDislikeContainer() {
-        const topBar = document.getElementById("top-level-buttons-computed");
-        if (topBar && !topBar.closest("[hidden]")) {
-            const seg = topBar.querySelector(
-                "segmented-like-dislike-button-view-model, ytd-segmented-like-dislike-button-renderer"
-            );
-            if (seg) return seg;
-        }
-        return document.querySelector(
-            "ytd-watch-metadata segmented-like-dislike-button-view-model, " +
-            "ytd-watch-metadata ytd-segmented-like-dislike-button-renderer, " +
-            "ytd-watch-flexy:not([hidden]) segmented-like-dislike-button-view-model, " +
-            "ytd-watch-flexy:not([hidden]) ytd-segmented-like-dislike-button-renderer"
-        );
-    }
-
-    function findShortsCommentsAnchor() {
-        const selectors = [
-            "ytd-reel-video-renderer[is-active] reel-action-bar-view-model > button-view-model",
-            "ytd-reel-video-renderer[is-active] #actions #comments-button",
-            "ytd-shorts:not([hidden]) reel-action-bar-view-model > button-view-model",
-            "ytd-shorts:not([hidden]) #actions #comments-button",
-            "ytd-shorts:not([hidden]) reel-action-bar-view-model > like-button-view-model",
-            "ytd-shorts:not([hidden]) #actions #like-button"
-        ];
-        for (let i = 0; i < selectors.length; i++) {
-            const el = document.querySelector(selectors[i]);
-            if (el && el.isConnected && !el.closest("[hidden]") && el.parentElement) {
-                return el;
-            }
-        }
-        return null;
-    }
-
-    function findButtonAnchor() {
-        if (isWatchPage()) {
-            const seg = findWatchLikeDislikeContainer();
-            return (seg && seg.parentElement) ? { anchor: seg, layout: "watch" } : null;
-        }
-        if (isShortsPage()) {
-            const comments = findShortsCommentsAnchor();
-            return (comments && comments.parentElement) ? { anchor: comments, layout: "shorts" } : null;
-        }
-        return null;
-    }
-
-    function placeWrapperAtTarget(target) {
-        if (!wrapperEl || !target || !target.anchor) return;
-        if (wrapperEl.dataset.layout !== target.layout) {
-            wrapperEl.dataset.layout = target.layout;
-        }
-        if (wrapperEl.previousElementSibling !== target.anchor) {
-            target.anchor.after(wrapperEl);
+    // --- Button Mounting & Shallow Bar Observer ---
+    function disconnectBarObserver() {
+        barSyncQueued = false;
+        if (barObserver) {
+            try { barObserver.disconnect(); } catch { }
+            barObserver = null;
+            observedBar = null;
         }
     }
 
-    function disconnectActionBarObserver() {
-        actionBarSyncQueued = false;
-        if (actionBarObserver) {
-            try { actionBarObserver.disconnect(); } catch { }
-            actionBarObserver = null;
-            observedActionBar = null;
-        }
-    }
-
-    function observeActionBar(parent) {
-        if (!parent || parent === observedActionBar) return;
-        disconnectActionBarObserver();
-        observedActionBar = parent;
-        actionBarObserver = new MutationObserver(() => {
-            if (!isButtonPage()) {
-                disconnectActionBarObserver();
+    function observeBar(parent) {
+        if (!parent || parent === observedBar) return;
+        disconnectBarObserver();
+        observedBar = parent;
+        barObserver = new MutationObserver(() => {
+            if (!isRuntimeActive || !isButtonPage()) {
+                disconnectBarObserver();
                 return;
             }
-            if (actionBarSyncQueued) return;
-            actionBarSyncQueued = true;
+            if (barSyncQueued) return;
+            barSyncQueued = true;
             queueMicrotask(() => {
-                actionBarSyncQueued = false;
-                if (!isButtonPage()) {
-                    disconnectActionBarObserver();
+                barSyncQueued = false;
+                if (!isRuntimeActive || !isButtonPage()) {
+                    disconnectBarObserver();
                     return;
                 }
-                if (!wrapperEl || !wrapperEl.isConnected) {
+                if (!wrapperEl || !wrapperEl.isConnected || wrapperEl.parentElement !== observedBar) {
                     insertButton();
-                } else {
-                    const target = findButtonAnchor();
+                } else if (IS_YOUTUBE) {
+                    const target = findButtonTarget();
                     if (target) {
                         placeWrapperAtTarget(target);
                     }
                 }
             });
         });
-        actionBarObserver.observe(parent, { childList: true });
+        barObserver.observe(parent, { childList: true });
     }
 
     function insertButton() {
-        if (!isButtonPage()) return false;
+        if (!isRuntimeActive || !isButtonPage()) return false;
 
-        const target = findButtonAnchor();
+        const target = findButtonTarget();
         if (!target) return false;
 
         ensureStyles();
-        observeActionBar(target.anchor.parentElement);
+        observeBar(target.parent);
 
         if (wrapperEl && wrapperEl.isConnected) {
             placeWrapperAtTarget(target);
@@ -2655,24 +3092,31 @@ html[dark] #yt-fbd-green-dot {
             return true;
         }
 
-        document.getElementById("yt-flashbang-defender-wrapper")?.remove();
+        if (wrapperEl) {
+            placeWrapperAtTarget(target);
+            syncAllUI();
+            return true;
+        }
+
+        document.getElementById("fbd-wrapper")?.remove();
 
         wrapperEl = document.createElement("div");
-        wrapperEl.id = "yt-flashbang-defender-wrapper";
-        wrapperEl.dataset.layout = target.layout;
+        wrapperEl.id = "fbd-wrapper";
+        if (target.layout) wrapperEl.dataset.layout = target.layout;
 
         btnEl = document.createElement("button");
-        btnEl.id = "yt-flashbang-defender-btn";
+        btnEl.id = "fbd-btn";
         btnEl.type = "button";
         btnEl.setAttribute("aria-label", "Flashbang Defender");
         btnEl.setAttribute("aria-haspopup", "dialog");
         btnEl.setAttribute("aria-expanded", "false");
 
+        const iconSize = IS_TWITCH ? "18" : "22";
         const svgNS = "http://www.w3.org/2000/svg";
         const svg = document.createElementNS(svgNS, "svg");
         svg.setAttribute("viewBox", "0 0 24 24");
-        svg.setAttribute("width", "22");
-        svg.setAttribute("height", "22");
+        svg.setAttribute("width", iconSize);
+        svg.setAttribute("height", iconSize);
         svg.setAttribute("fill", "none");
         svg.setAttribute("stroke", "currentColor");
         svg.setAttribute("stroke-width", "2");
@@ -2687,15 +3131,25 @@ html[dark] #yt-fbd-green-dot {
         btnEl.appendChild(svg);
 
         dotEl = document.createElement("span");
-        dotEl.id = "yt-fbd-green-dot";
+        dotEl.id = "fbd-green-dot";
         dotEl.setAttribute("aria-hidden", "true");
         btnEl.appendChild(dotEl);
 
         tooltipEl = document.createElement("div");
-        tooltipEl.id = "yt-flashbang-defender-tooltip";
+        tooltipEl.id = "fbd-tooltip";
         tooltipEl.setAttribute("role", "tooltip");
 
         wrapperEl.append(btnEl, tooltipEl);
+
+        if (IS_TWITCH) {
+            btnEl.addEventListener("dblclick", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+            });
+            btnEl.addEventListener("mousedown", (e) => {
+                e.stopPropagation();
+            });
+        }
 
         btnEl.addEventListener("click", (e) => {
             e.preventDefault();
@@ -2723,6 +3177,7 @@ html[dark] #yt-fbd-green-dot {
     function ensureMountedWithRetry(attemptsLeft, delayMs) {
         clearTimeout(mountRetryTimer);
         mountRetryTimer = null;
+        if (!isRuntimeActive) return;
 
         bindVideo();
         const needsButton = isButtonPage();
@@ -2730,7 +3185,7 @@ html[dark] #yt-fbd-green-dot {
         const videoReady = Boolean(activeVideo);
 
         if (!needsButton && !videoReady) {
-            // Non-video pages (Home/Search/etc.) only need a short retry in case miniplayer mounts
+            // Non-video pages (YouTube Home/Search/etc.) only need a short retry in case miniplayer mounts
             if (attemptsLeft > 2) attemptsLeft = 2;
         }
 
@@ -2742,20 +3197,32 @@ html[dark] #yt-fbd-green-dot {
         }
     }
 
+    // Capture-phase media hook (Twitch): zero-CPU detection whenever a Twitch <video> mounts, loads, or restarts
+    function onCaptureMediaEvent(e) {
+        if (!isRuntimeActive || !IS_TWITCH) return;
+        const target = e.target;
+        if (!target || target.tagName !== "VIDEO") return;
+        if (!isTwitchPlayerVideo(target)) return;
+
+        if (target !== activeVideo || !wrapperEl || !wrapperEl.isConnected) {
+            ensureMountedWithRetry(10, 120);
+        }
+    }
+
     function onNavigate() {
+        if (!isRuntimeActive) return;
         const href = location.href;
         const urlChanged = href !== lastNavUrl;
         lastNavUrl = href;
 
         if (!urlChanged) {
-            // Non-navigation yt-player-updated / yt-page-data-updated: skip if already cleanly mounted
             if (isVideoVisibleInDom(activeVideo) && (!isButtonPage() || (wrapperEl && wrapperEl.isConnected && !wrapperEl.closest("[hidden]")))) {
                 return;
             }
         } else {
             closePopup(false);
             if (!isButtonPage()) {
-                disconnectActionBarObserver();
+                disconnectBarObserver();
             }
             webglFailed = false;
             needsStateReset = true;
@@ -2772,12 +3239,15 @@ html[dark] #yt-fbd-green-dot {
     }
 
     function onVisibilityChange() {
+        if (!isRuntimeActive) return;
         if (document.hidden) {
             cancelFrameLoop();
             lastFrameTime = 0;
             return;
         }
         if (isButtonPage() && (!wrapperEl || !wrapperEl.isConnected || wrapperEl.closest("[hidden]"))) {
+            ensureMountedWithRetry(8, 200);
+        } else if (IS_TWITCH && (!activeVideo || !activeVideo.isConnected)) {
             ensureMountedWithRetry(8, 200);
         }
         if (isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
@@ -2790,11 +3260,57 @@ html[dark] #yt-fbd-green-dot {
     }
 
     function onFullscreenChange() {
+        if (!isRuntimeActive) return;
+        if (isPopupOpen) closePopup(false);
         cachedObjectFit = "";
         markLayoutDirty();
     }
 
-    function stopAll() {
+    // --- Platform Runtime Start / Stop (0 footprint when platform is disabled) ---
+    function startRuntime() {
+        if (isRuntimeActive) return;
+        isRuntimeActive = true;
+        lastNavUrl = location.href;
+        webglFailed = false;
+        needsStateReset = true;
+
+        // Re-read current platform's saved settings in case they changed while disabled
+        isEnabled = getSavedEnabled();
+        currentMode = getSavedMode();
+        manualGain = getSavedManualGain();
+        autoSensitivity = getSavedAutoSensitivity();
+        pass1Grid = getSavedPass1Grid();
+
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        document.addEventListener("fullscreenchange", onFullscreenChange);
+        window.addEventListener("resize", onWindowResize, { passive: true });
+
+        if (IS_YOUTUBE) {
+            window.addEventListener("yt-navigate-finish", onNavigate);
+            window.addEventListener("yt-page-data-updated", onNavigate);
+            window.addEventListener("yt-player-updated", onNavigate);
+        } else if (IS_TWITCH) {
+            document.addEventListener("play", onCaptureMediaEvent, true);
+            document.addEventListener("loadeddata", onCaptureMediaEvent, true);
+            window.addEventListener("popstate", onNavigate);
+            if (window.navigation && typeof window.navigation.addEventListener === "function") {
+                window.navigation.addEventListener("navigatesuccess", onNavigate);
+            }
+        }
+
+        // Defensively remove any leftover DOM elements
+        document.getElementById("fbd-wrapper")?.remove();
+        document.getElementById("fbd-popup")?.remove();
+        document.getElementById("fbd-webgl-canvas")?.remove();
+        document.getElementById("fbd-styles")?.remove();
+
+        ensureMountedWithRetry(16, 150);
+    }
+
+    function stopRuntime() {
+        if (!isRuntimeActive) return;
+        isRuntimeActive = false;
+
         unbindVideo();
         destroyWebGLCanvas();
         closePopup(false);
@@ -2806,6 +3322,7 @@ html[dark] #yt-fbd-green-dot {
         powerPillEl = optAutoEl = optManualEl = sliderContEl = sliderLabelEl = sliderInputEl = sliderValEl = null;
         tabGeneralEl = tabAdvancedEl = panelGeneralEl = panelAdvancedEl = gridValEl = gridMetaEl = null;
         gridBtns = [];
+        platformPills = Object.create(null);
         activePopupTab = "general";
 
         if (wrapperEl) {
@@ -2820,11 +3337,13 @@ html[dark] #yt-fbd-green-dot {
             styleEl = null;
         }
 
-        document.getElementById("yt-flashbang-defender-wrapper")?.remove();
-        document.getElementById("yt-fbd-webgl-canvas")?.remove();
-        document.getElementById("yt-fbd-styles")?.remove();
+        document.getElementById("fbd-wrapper")?.remove();
+        document.getElementById("fbd-popup")?.remove();
+        document.getElementById("fbd-webgl-canvas")?.remove();
+        document.getElementById("fbd-styles")?.remove();
 
-        disconnectActionBarObserver();
+        disconnectBarObserver();
+        disconnectVideoRefObserver();
 
         clearTimeout(navTimer);
         clearTimeout(mountRetryTimer);
@@ -2833,25 +3352,107 @@ html[dark] #yt-fbd-green-dot {
         document.removeEventListener("visibilitychange", onVisibilityChange);
         document.removeEventListener("fullscreenchange", onFullscreenChange);
         window.removeEventListener("resize", onWindowResize);
-        window.removeEventListener("yt-navigate-finish", onNavigate);
-        window.removeEventListener("yt-page-data-updated", onNavigate);
-        window.removeEventListener("yt-player-updated", onNavigate);
+
+        if (IS_YOUTUBE) {
+            window.removeEventListener("yt-navigate-finish", onNavigate);
+            window.removeEventListener("yt-page-data-updated", onNavigate);
+            window.removeEventListener("yt-player-updated", onNavigate);
+        } else if (IS_TWITCH) {
+            document.removeEventListener("play", onCaptureMediaEvent, true);
+            document.removeEventListener("loadeddata", onCaptureMediaEvent, true);
+            window.removeEventListener("popstate", onNavigate);
+            if (window.navigation && typeof window.navigation.removeEventListener === "function") {
+                window.navigation.removeEventListener("navigatesuccess", onNavigate);
+            }
+        }
     }
 
-    window.__YT_FBD_STOP__ = stopAll;
+    // --- Per-Platform Master Toggle (GM Menu + Popup + Cross-Tab Live Sync) ---
+    function unregisterMenuCommands() {
+        if (typeof GM_unregisterMenuCommand === "function") {
+            for (let i = 0; i < menuCommandIds.length; i++) {
+                try { GM_unregisterMenuCommand(menuCommandIds[i]); } catch { }
+            }
+        }
+        menuCommandIds = [];
+    }
 
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    document.addEventListener("fullscreenchange", onFullscreenChange);
-    window.addEventListener("resize", onWindowResize, { passive: true });
-    window.addEventListener("yt-navigate-finish", onNavigate);
-    window.addEventListener("yt-page-data-updated", onNavigate);
-    window.addEventListener("yt-player-updated", onNavigate);
+    function refreshMenuCommands() {
+        if (typeof GM_registerMenuCommand !== "function") return;
+        unregisterMenuCommands();
 
-    // Defensively remove any leftover DOM elements
-    document.getElementById("yt-flashbang-defender-wrapper")?.remove();
-    document.getElementById("yt-flashbang-defender-popup")?.remove();
-    document.getElementById("yt-fbd-webgl-canvas")?.remove();
-    document.getElementById("yt-fbd-styles")?.remove();
+        for (let i = 0; i < PLATFORM_LIST.length; i++) {
+            const p = PLATFORM_LIST[i];
+            const enabled = getPlatformSiteEnabled(p.id);
+            const icon = enabled ? "✓" : "✕";
+            const status = enabled ? "Enabled" : "Disabled";
+            const currentTag = (p.id === PLATFORM) ? " • this tab" : "";
+            const title = `${icon} ${p.label}: ${status}${currentTag}`;
+            try {
+                const id = GM_registerMenuCommand(title, () => {
+                    setPlatformSiteEnabled(p.id, !getPlatformSiteEnabled(p.id));
+                });
+                if (id !== undefined && id !== null) {
+                    menuCommandIds.push(id);
+                }
+            } catch { }
+        }
+    }
 
-    ensureMountedWithRetry(16, 150);
+    function applyPlatformSiteState(platformId, enabled) {
+        if (platformId === PLATFORM) {
+            if (enabled) {
+                startRuntime();
+            } else {
+                stopRuntime();
+            }
+        }
+        refreshMenuCommands();
+        if (popupEl) updatePopupUI();
+    }
+
+    function setPlatformSiteEnabled(platformId, enabled) {
+        const next = Boolean(enabled);
+        savePlatformSiteEnabled(platformId, next);
+        applyPlatformSiteState(platformId, next);
+    }
+
+    function attachValueChangeListeners() {
+        if (typeof GM_addValueChangeListener !== "function") return;
+        for (let i = 0; i < PLATFORM_LIST.length; i++) {
+            const p = PLATFORM_LIST[i];
+            try {
+                const lid = GM_addValueChangeListener(siteEnabledKey(p.id), (_name, _oldVal, newVal) => {
+                    applyPlatformSiteState(p.id, parseBool(newVal, true));
+                });
+                if (lid !== undefined && lid !== null) {
+                    valueListenerIds.push(lid);
+                }
+            } catch { }
+        }
+    }
+
+    function detachValueChangeListeners() {
+        if (typeof GM_removeValueChangeListener === "function") {
+            for (let i = 0; i < valueListenerIds.length; i++) {
+                try { GM_removeValueChangeListener(valueListenerIds[i]); } catch { }
+            }
+        }
+        valueListenerIds = [];
+    }
+
+    function stopAll() {
+        stopRuntime();
+        unregisterMenuCommands();
+        detachValueChangeListeners();
+    }
+
+    window.__FBD_STOP__ = stopAll;
+
+    attachValueChangeListeners();
+    refreshMenuCommands();
+
+    if (getPlatformSiteEnabled(PLATFORM)) {
+        startRuntime();
+    }
 })();

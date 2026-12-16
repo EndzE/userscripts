@@ -16,6 +16,12 @@ Adds Steam, Epic Games, and GOG buttons to game pages on [byxatab.com](https://b
 - **File:** [`byxatab-store-buttons.user.js`](byxatab-store-buttons.user.js)
 - **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/byxatab-store-buttons.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/604250-byxatab-store-buttons)
 
+### Flashbang Defender
+Protects your eyes by automatically detecting and dampening sudden blinding white frames, flares, and flashbang transitions on YouTube and Twitch using real-time 0-frame WebGL2 processing, with per-platform settings and enable/disable toggles.
+
+- **File:** [`youtube-flashbang-defender.user.js`](youtube-flashbang-defender.user.js)
+- **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-flashbang-defender.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/606437-youtube-flashbang-defender)
+
 ### Givee.Club - Card Dimmer
 Adds a top-right toggle button on game cards to dim or undim them, preserving hidden cards across reloads and syncing in real time across open tabs.
 
@@ -33,12 +39,6 @@ Automatically switches YouTube chat from Top Chat to Live Chat, with minimal CPU
 
 - **File:** [`youtube-default-to-live-chat.user.js`](youtube-default-to-live-chat.user.js)
 - **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-default-to-live-chat.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/604260-youtube-default-to-live-chat)
-
-### YouTube - Flashbang Defender
-Protects your eyes by automatically detecting and dampening sudden blinding white frames, flares, and flashbang transitions in YouTube videos using real-time WebGL processing.
-
-- **File:** [`youtube-flashbang-defender.user.js`](youtube-flashbang-defender.user.js)
-- **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-flashbang-defender.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/606437-youtube-flashbang-defender)
 
 ### YouTube - Livechat GoToChannel
 Restores the "Go to channel" option in YouTube live chat with instant context menus, hover prefetching, and debounce bypass.
