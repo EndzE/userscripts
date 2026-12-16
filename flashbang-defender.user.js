@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      2.0.1
+// @version      2.0.2
 // @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube and Twitch using a 0-frame WebGL2 shader.
 // @author       EndzE
 // @license      MIT
@@ -228,75 +228,18 @@ void main() {
     gl_Position = vec4(pos, 0.0, 1.0);
 }`;
 
-    // Pass 2a FS: 8x3 parallel tile reduction (24 threads x 4x6=24 texels/tile, 3x core RGBA32UI MRT)
-    //   outH0: bins 0..15 packed as 4x8-bit counters per uint (max 24 <= 255)
-    //   outH1: bins 16..31 packed as 4x8-bit counters per uint
-    //   outStats: (sumW255, sumDiff255, activeCount | (diffActiveCount << 16), whitePixelCount)
-    const PASS2A_FRAG_SRC = `#version 300 es
-precision highp float;
-precision highp int;
-
-uniform mediump sampler2D uCurrDown;
-uniform float uWhitePixThresh;
-
-layout(location = 0) out uvec4 outH0;
-layout(location = 1) out uvec4 outH1;
-layout(location = 2) out uvec4 outStats;
-
-void main() {
-    ivec2 tile = ivec2(gl_FragCoord.xy);
-    int x0 = tile.x * 4;
-    int y0 = tile.y * 6;
-
-    uvec4 h0 = uvec4(0u);
-    uvec4 h1 = uvec4(0u);
-    uint sumW255 = 0u;
-    uint sumDiff255 = 0u;
-    uint actCnt = 0u;
-    uint diffCnt = 0u;
-    uint whiteCnt = 0u;
-
-    for (int dy = 0; dy < 6; dy++) {
-        for (int dx = 0; dx < 4; dx++) {
-            vec4 s = texelFetch(uCurrDown, ivec2(x0 + dx, y0 + dy), 0);
-            uint da = uint(s.g >= 0.2);
-            uint ca = uint(s.g >= 0.5);
-
-            diffCnt += da;
-            sumDiff255 += uint(s.a * 255.0 + 0.5) * da;
-
-            actCnt += ca;
-            sumW255 += uint(s.r * 255.0 + 0.5) * ca;
-            whiteCnt += uint(s.r >= uWhitePixThresh) * ca;
-
-            uint bin = min(uint(s.r * 31.0 + 0.5), 31u);
-            uint addVal = ca << ((bin & 3u) << 3u);
-            uint slot = bin >> 2u;
-            uvec4 m = uvec4(equal(uvec4(slot & 3u), uvec4(0u, 1u, 2u, 3u))) * addVal;
-            uint isHi = slot >> 2u;
-            h0 += m * (1u - isHi);
-            h1 += m * isHi;
-        }
-    }
-
-    outH0 = h0;
-    outH1 = h1;
-    outStats = uvec4(sumW255, sumDiff255, actCnt | (diffCnt << 16u), whiteCnt);
-}`;
-
-    // Pass 2b FS: 1x1 RGBA32UI detector + SIMD 24-tile histogram merge + scene-cut + strobe guard
+    // Pass 2 FS: Single-pass 1x1 RGBA32UI branchless reduction + detector + scene-cut + strobe guard
+    // Eliminates the 8x3 MRT tile pass (3x RGBA32UI textures + FBO switch/barriers per frame)
     // State uvec4:
     //   r: floatBitsToUint(gain)
     //   g: floatBitsToUint(baseline)
     //   b: packUnorm2x16(vec2(holdRemaining, strobeHeat))
     //   a: flags bitmask (bit0=hasBaseline, bit1=wasFlashing, bit2=hasPrevDown)
-    const PASS2B_FRAG_SRC = `#version 300 es
+    const PASS2_FRAG_SRC = `#version 300 es
 precision highp float;
 precision highp int;
 
-uniform highp usampler2D uTileH0;
-uniform highp usampler2D uTileH1;
-uniform highp usampler2D uTileStats;
+uniform mediump sampler2D uCurrDown;
 uniform highp usampler2D uPrevState;
 uniform float uDtMs;
 uniform int uResetState;
@@ -350,57 +293,77 @@ void main() {
         hasPrevDown = (prev.a & 4u) != 0u;
     }
 
-    // Merge 24 tiles (8x3), widening 8-bit bins to 16-bit SIMD lanes (max 576 << 65535)
-    uvec4 a0 = uvec4(0u);
-    uvec4 a1 = uvec4(0u);
-    uvec4 b0 = uvec4(0u);
-    uvec4 b1 = uvec4(0u);
-    uvec4 st = uvec4(0u);
+    float sens = clamp(uSensitivity, 0.0, 1.0);
+    float whitePixThresh = (230.0 - 50.0 * sens) / 255.0;
 
-    for (int ty = 0; ty < 3; ty++) {
-        for (int tx = 0; tx < 8; tx++) {
-            uvec4 r0 = texelFetch(uTileH0, ivec2(tx, ty), 0);
-            uvec4 r1 = texelFetch(uTileH1, ivec2(tx, ty), 0);
-            a0 += r0 & 0x00FF00FFu;
-            a1 += (r0 >> 8u) & 0x00FF00FFu;
-            b0 += r1 & 0x00FF00FFu;
-            b1 += (r1 >> 8u) & 0x00FF00FFu;
-            st += texelFetch(uTileStats, ivec2(tx, ty), 0);
+    // Direct 32x18 L1-cached branchless reduction into 32 16-bit histogram bins (4x uvec4, max 576 << 65535)
+    uvec4 h0 = uvec4(0u);
+    uvec4 h1 = uvec4(0u);
+    uvec4 h2 = uvec4(0u);
+    uvec4 h3 = uvec4(0u);
+    uint sumW255 = 0u;
+    uint sumDiff255 = 0u;
+    uint actCnt = 0u;
+    uint diffCnt = 0u;
+    uint whiteCnt = 0u;
+
+    for (int y = 0; y < 18; y++) {
+        for (int x = 0; x < 32; x++) {
+            vec4 s = texelFetch(uCurrDown, ivec2(x, y), 0);
+            uint da = uint(s.g >= 0.2);
+            uint ca = uint(s.g >= 0.5);
+
+            diffCnt += da;
+            sumDiff255 += uint(s.a * 255.0 + 0.5) * da;
+
+            actCnt += ca;
+            sumW255 += uint(s.r * 255.0 + 0.5) * ca;
+            whiteCnt += uint(s.r >= whitePixThresh) * ca;
+
+            uint bin = min(uint(s.r * 31.0 + 0.5), 31u);
+            uint addVal = ca << ((bin & 1u) << 4u);
+            uint slot = bin >> 1u;
+            uvec4 m = uvec4(equal(uvec4(slot & 3u), uvec4(0u, 1u, 2u, 3u))) * addVal;
+            uint grp = slot >> 2u;
+            h0 += m * uint(grp == 0u);
+            h1 += m * uint(grp == 1u);
+            h2 += m * uint(grp == 2u);
+            h3 += m * uint(grp == 3u);
         }
     }
 
-    float totalWhite = float(st.x) / 255.0;
-    float frameDiff = float(st.y) / 255.0;
-    float activePixels = float(st.z & 0xFFFFu);
-    float diffActivePixels = float(st.z >> 16u);
-    float whitePixelCount = float(st.w);
+    float totalWhite = float(sumW255) / 255.0;
+    float frameDiff = float(sumDiff255) / 255.0;
+    float activePixels = float(actCnt);
+    float diffActivePixels = float(diffCnt);
+    float whitePixelCount = float(whiteCnt);
 
     float denom = max(activePixels, MIN_ACTIVE_PIXELS);
     int topCount = max(1, int(floor(denom * 0.10 + 0.5)));
 
     int taken = 0;
     int peakSum = 0;
-    consumePair((b1.w & 0xFFFF0000u) | (b0.w >> 16u), 30, topCount, taken, peakSum);
-    consumePair(((b1.w & 0xFFFFu) << 16u) | (b0.w & 0xFFFFu), 28, topCount, taken, peakSum);
-    consumePair((b1.z & 0xFFFF0000u) | (b0.z >> 16u), 26, topCount, taken, peakSum);
-    consumePair(((b1.z & 0xFFFFu) << 16u) | (b0.z & 0xFFFFu), 24, topCount, taken, peakSum);
+    consumePair(h3.w, 30, topCount, taken, peakSum);
+    consumePair(h3.z, 28, topCount, taken, peakSum);
+    consumePair(h3.y, 26, topCount, taken, peakSum);
+    consumePair(h3.x, 24, topCount, taken, peakSum);
     if (taken < topCount) {
-        consumePair((b1.y & 0xFFFF0000u) | (b0.y >> 16u), 22, topCount, taken, peakSum);
-        consumePair(((b1.y & 0xFFFFu) << 16u) | (b0.y & 0xFFFFu), 20, topCount, taken, peakSum);
-        consumePair((b1.x & 0xFFFF0000u) | (b0.x >> 16u), 18, topCount, taken, peakSum);
-        consumePair(((b1.x & 0xFFFFu) << 16u) | (b0.x & 0xFFFFu), 16, topCount, taken, peakSum);
+        consumePair(h2.w, 22, topCount, taken, peakSum);
+        consumePair(h2.z, 20, topCount, taken, peakSum);
+        consumePair(h2.y, 18, topCount, taken, peakSum);
+        consumePair(h2.x, 16, topCount, taken, peakSum);
     }
     if (taken < topCount) {
-        consumePair((a1.w & 0xFFFF0000u) | (a0.w >> 16u), 14, topCount, taken, peakSum);
-        consumePair(((a1.w & 0xFFFFu) << 16u) | (a0.w & 0xFFFFu), 12, topCount, taken, peakSum);
-        consumePair((a1.z & 0xFFFF0000u) | (a0.z >> 16u), 10, topCount, taken, peakSum);
-        consumePair(((a1.z & 0xFFFFu) << 16u) | (a0.z & 0xFFFFu), 8, topCount, taken, peakSum);
+        consumePair(h1.w, 14, topCount, taken, peakSum);
+        consumePair(h1.z, 12, topCount, taken, peakSum);
+        consumePair(h1.y, 10, topCount, taken, peakSum);
+        consumePair(h1.x, 8, topCount, taken, peakSum);
     }
     if (taken < topCount) {
-        consumePair((a1.y & 0xFFFF0000u) | (a0.y >> 16u), 6, topCount, taken, peakSum);
-        consumePair(((a1.y & 0xFFFFu) << 16u) | (a0.y & 0xFFFFu), 4, topCount, taken, peakSum);
-        consumePair((a1.x & 0xFFFF0000u) | (a0.x >> 16u), 2, topCount, taken, peakSum);
-        consumePair(((a1.x & 0xFFFFu) << 16u) | (a0.x & 0xFFFFu), 0, topCount, taken, peakSum);
+        consumePair(h0.w, 6, topCount, taken, peakSum);
+        consumePair(h0.z, 4, topCount, taken, peakSum);
+        consumePair(h0.y, 2, topCount, taken, peakSum);
+        consumePair(h0.x, 0, topCount, taken, peakSum);
     }
 
     float whiteMean = totalWhite / denom;
@@ -412,7 +375,6 @@ void main() {
     bool isSceneCut = hasPrevDown && (meanFrameDiff >= SCENE_CUT_DIFF);
 
     // Sensitivity-scaled thresholds (0.0 = strictest, 0.5 = balanced default, 1.0 = most sensitive)
-    float sens = clamp(uSensitivity, 0.0, 1.0);
     float sustainedPeak  = mix(238.0 / 255.0, 214.0 / 255.0, sens);
     float washMean       = mix(165.0 / 255.0, 115.0 / 255.0, sens);
     float sustainedRatio = mix(0.52, 0.24, sens);
@@ -541,14 +503,12 @@ void main() {
     let progPass1 = null;
     let pass1Programs = Object.create(null);
     let initPass1Grid = DEFAULT_PASS1_GRID;
-    let progPass2a = null;
-    let progPass2b = null;
+    let progPass2 = null;
     let progPass3 = null;
     let extParallelCompile = null;
     let programsReady = false;
     let pendingShaders = [];
     let compilePollRafId = null;
-    let locWhitePixThresh = null;
     let locDtMs = null;
     let locResetState = null;
     let locSensitivity = null;
@@ -559,9 +519,6 @@ void main() {
     let downFbo = [null, null];
     let downReadIdx = 0;
     let downWriteIdx = 1;
-
-    let tileTex = [null, null, null];
-    let tileFbo = null;
 
     let stateTex = [null, null];
     let stateFbo = [null, null];
@@ -699,20 +656,11 @@ void main() {
         return prog;
     }
 
-    function getWhitePixThreshold(sens) {
-        // 0.0 (strict) -> 230/255, 0.5 (balanced default) -> 205/255, 1.0 (sensitive) -> 180/255
-        return (230.0 - 50.0 * sens) / 255.0;
-    }
-
     function uploadSensitivityUniforms() {
         if (!gl || !programsReady || isContextLost || webglFailed) return;
         if (autoSensitivity === lastUploadedSensitivity) return;
-        if (progPass2a && locWhitePixThresh) {
-            gl.useProgram(progPass2a);
-            gl.uniform1f(locWhitePixThresh, getWhitePixThreshold(autoSensitivity));
-        }
-        if (progPass2b && locSensitivity) {
-            gl.useProgram(progPass2b);
+        if (progPass2 && locSensitivity) {
+            gl.useProgram(progPass2);
             gl.uniform1f(locSensitivity, autoSensitivity);
         }
         gl.useProgram(null);
@@ -775,9 +723,9 @@ void main() {
     }
 
     function finalizePrograms() {
-        if (!gl || !progPass1 || !progPass2a || !progPass2b || !progPass3) return false;
+        if (!gl || !progPass1 || !progPass2 || !progPass3) return false;
         try {
-            const progs = [progPass1, progPass2a, progPass2b, progPass3];
+            const progs = [progPass1, progPass2, progPass3];
             for (let i = 0; i < progs.length; i++) {
                 if (!gl.getProgramParameter(progs[i], gl.LINK_STATUS)) {
                     throw new Error("Program link error: " + gl.getProgramInfoLog(progs[i]));
@@ -789,25 +737,17 @@ void main() {
             //   Unit 0: videoTex (never rebound)
             //   Unit 1: downTex ping-pong
             //   Unit 2: stateTex ping-pong
-            //   Units 3..5: tileTex[0..2] (8x3 MRT, never rebound)
             gl.useProgram(progPass1);
             gl.uniform1i(gl.getUniformLocation(progPass1, "uVideo"), 0);
             gl.uniform1i(gl.getUniformLocation(progPass1, "uPrevDown"), 1);
             pass1Programs[initPass1Grid] = progPass1;
 
-            gl.useProgram(progPass2a);
-            gl.uniform1i(gl.getUniformLocation(progPass2a, "uCurrDown"), 1);
-            locWhitePixThresh = gl.getUniformLocation(progPass2a, "uWhitePixThresh");
-            gl.uniform1f(locWhitePixThresh, getWhitePixThreshold(autoSensitivity));
-
-            gl.useProgram(progPass2b);
-            gl.uniform1i(gl.getUniformLocation(progPass2b, "uPrevState"), 2);
-            gl.uniform1i(gl.getUniformLocation(progPass2b, "uTileH0"), 3);
-            gl.uniform1i(gl.getUniformLocation(progPass2b, "uTileH1"), 4);
-            gl.uniform1i(gl.getUniformLocation(progPass2b, "uTileStats"), 5);
-            locDtMs = gl.getUniformLocation(progPass2b, "uDtMs");
-            locResetState = gl.getUniformLocation(progPass2b, "uResetState");
-            locSensitivity = gl.getUniformLocation(progPass2b, "uSensitivity");
+            gl.useProgram(progPass2);
+            gl.uniform1i(gl.getUniformLocation(progPass2, "uCurrDown"), 1);
+            gl.uniform1i(gl.getUniformLocation(progPass2, "uPrevState"), 2);
+            locDtMs = gl.getUniformLocation(progPass2, "uDtMs");
+            locResetState = gl.getUniformLocation(progPass2, "uResetState");
+            locSensitivity = gl.getUniformLocation(progPass2, "uSensitivity");
             gl.uniform1f(locSensitivity, autoSensitivity);
             lastUploadedSensitivity = autoSensitivity;
 
@@ -836,15 +776,14 @@ void main() {
 
     function checkProgramsReady() {
         if (programsReady) return true;
-        if (!gl || isContextLost || webglFailed || !progPass1 || !progPass2a || !progPass2b || !progPass3) {
+        if (!gl || isContextLost || webglFailed || !progPass1 || !progPass2 || !progPass3) {
             return false;
         }
         if (extParallelCompile) {
             const flag = extParallelCompile.COMPLETION_STATUS_KHR;
             if (
                 !gl.getProgramParameter(progPass1, flag) ||
-                !gl.getProgramParameter(progPass2a, flag) ||
-                !gl.getProgramParameter(progPass2b, flag) ||
+                !gl.getProgramParameter(progPass2, flag) ||
                 !gl.getProgramParameter(progPass3, flag)
             ) {
                 return false;
@@ -906,22 +845,6 @@ void main() {
         return fbo;
     }
 
-    function createTileMrtFbo(context, textures) {
-        const fbo = context.createFramebuffer();
-        context.bindFramebuffer(context.FRAMEBUFFER, fbo);
-        context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, textures[0], 0);
-        context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT1, context.TEXTURE_2D, textures[1], 0);
-        context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT2, context.TEXTURE_2D, textures[2], 0);
-        context.drawBuffers([context.COLOR_ATTACHMENT0, context.COLOR_ATTACHMENT1, context.COLOR_ATTACHMENT2]);
-        const status = context.checkFramebufferStatus(context.FRAMEBUFFER);
-        context.bindFramebuffer(context.FRAMEBUFFER, null);
-        if (status !== context.FRAMEBUFFER_COMPLETE) {
-            context.deleteFramebuffer(fbo);
-            throw new Error("Incomplete MRT FBO: " + status);
-        }
-        return fbo;
-    }
-
     function initWebGLResources() {
         if (!gl) return false;
         try {
@@ -936,8 +859,7 @@ void main() {
             pass1Programs = Object.create(null);
             initPass1Grid = pass1Grid;
             progPass1 = startProgramLink(gl, VERT_PASS1_SRC, buildPass1FragSrc(initPass1Grid));
-            progPass2a = startProgramLink(gl, VERT_PASS2_SRC, PASS2A_FRAG_SRC);
-            progPass2b = startProgramLink(gl, VERT_PASS2_SRC, PASS2B_FRAG_SRC);
+            progPass2 = startProgramLink(gl, VERT_PASS2_SRC, PASS2_FRAG_SRC);
             progPass3 = startProgramLink(gl, VERT_PASS3_SRC, PASS3_FRAG_SRC);
 
             videoTex = createVideoTexture(gl);
@@ -946,11 +868,6 @@ void main() {
             downTex[1] = createImmutableTexture(gl, gl.RGBA8, 32, 18, gl.NEAREST);
             downFbo[0] = createFbo(gl, downTex[0]);
             downFbo[1] = createFbo(gl, downTex[1]);
-
-            tileTex[0] = createImmutableTexture(gl, gl.RGBA32UI, 8, 3, gl.NEAREST);
-            tileTex[1] = createImmutableTexture(gl, gl.RGBA32UI, 8, 3, gl.NEAREST);
-            tileTex[2] = createImmutableTexture(gl, gl.RGBA32UI, 8, 3, gl.NEAREST);
-            tileFbo = createTileMrtFbo(gl, tileTex);
 
             // Initial 1x1 RGBA32UI state: gain=1.0f (0x3F800000), baseline=0, hold/heat=0, flags=0
             const initState = new Uint32Array([0x3F800000, 0, 0, 0]);
@@ -969,12 +886,6 @@ void main() {
             lastSentReset = -1;
 
             // Establish all persistent unit bindings AFTER all textures are created
-            gl.activeTexture(gl.TEXTURE5);
-            gl.bindTexture(gl.TEXTURE_2D, tileTex[2]);
-            gl.activeTexture(gl.TEXTURE4);
-            gl.bindTexture(gl.TEXTURE_2D, tileTex[1]);
-            gl.activeTexture(gl.TEXTURE3);
-            gl.bindTexture(gl.TEXTURE_2D, tileTex[0]);
             gl.activeTexture(gl.TEXTURE2);
             gl.bindTexture(gl.TEXTURE_2D, stateTex[0]);
             gl.activeTexture(gl.TEXTURE1);
@@ -1008,10 +919,6 @@ void main() {
                 if (downTex[1]) gl.deleteTexture(downTex[1]);
                 if (downFbo[0]) gl.deleteFramebuffer(downFbo[0]);
                 if (downFbo[1]) gl.deleteFramebuffer(downFbo[1]);
-                if (tileTex[0]) gl.deleteTexture(tileTex[0]);
-                if (tileTex[1]) gl.deleteTexture(tileTex[1]);
-                if (tileTex[2]) gl.deleteTexture(tileTex[2]);
-                if (tileFbo) gl.deleteFramebuffer(tileFbo);
                 if (stateTex[0]) gl.deleteTexture(stateTex[0]);
                 if (stateTex[1]) gl.deleteTexture(stateTex[1]);
                 if (stateFbo[0]) gl.deleteFramebuffer(stateFbo[0]);
@@ -1025,25 +932,22 @@ void main() {
                     }
                 }
                 if (progPass1 && !deletedPass1.has(progPass1)) gl.deleteProgram(progPass1);
-                if (progPass2a) gl.deleteProgram(progPass2a);
-                if (progPass2b) gl.deleteProgram(progPass2b);
+                if (progPass2) gl.deleteProgram(progPass2);
                 if (progPass3) gl.deleteProgram(progPass3);
                 if (glVao) gl.deleteVertexArray(glVao);
             } catch { }
         }
         glVao = null;
-        progPass1 = progPass2a = progPass2b = progPass3 = null;
+        progPass1 = progPass2 = progPass3 = null;
         pass1Programs = Object.create(null);
         extParallelCompile = null;
         programsReady = false;
         videoTex = null;
         downTex = [null, null];
         downFbo = [null, null];
-        tileTex = [null, null, null];
-        tileFbo = null;
         stateTex = [null, null];
         stateFbo = [null, null];
-        locWhitePixThresh = locDtMs = locResetState = locSensitivity = locUvScale = null;
+        locDtMs = locResetState = locSensitivity = locUvScale = null;
         lastSentReset = -1;
         lastUploadedSensitivity = NaN;
         lastUploadedUvScaleX = NaN;
@@ -1876,7 +1780,7 @@ html[dark] #fbd-green-dot {
             if (!syncCanvasLayout()) return !webglFailed;
         }
 
-        if (!gl || !progPass1 || !progPass2a || !progPass2b || !progPass3) {
+        if (!gl || !progPass1 || !progPass2 || !progPass3) {
             return !webglFailed;
         }
 
@@ -1905,19 +1809,13 @@ html[dark] #fbd-green-dot {
             gl.useProgram(progPass1);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-            // --- PASS 2a: 8x3 parallel tile reduction (24 threads x 4x6 texels -> 3x RGBA32UI MRT) ---
+            // --- PASS 2: Single-pass 1x1 RGBA32UI branchless reduction + detector + scene-cut + strobe guard ---
+            // Unit 1 = downTex[downWriteIdx], Unit 2 = stateTex[stateReadIdx] (already bound!)
             gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, downTex[downWriteIdx]);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, tileFbo);
-            gl.viewport(0, 0, 8, 3);
-            gl.useProgram(progPass2a);
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-            // --- PASS 2b: 1x1 RGBA32UI detector + SIMD 24-tile merge + scene-cut + strobe guard ---
-            // Unit 2 = stateTex[stateReadIdx], Units 3..5 = tileTex[0..2] (permanently bound!)
             gl.bindFramebuffer(gl.FRAMEBUFFER, stateFbo[stateWriteIdx]);
             gl.viewport(0, 0, 1, 1);
-            gl.useProgram(progPass2b);
+            gl.useProgram(progPass2);
             gl.uniform1f(locDtMs, dtMs);
 
             const resetInt = needsStateReset ? 1 : 0;
