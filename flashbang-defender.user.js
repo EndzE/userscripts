@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      2.0.0
+// @version      2.0.1
 // @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube and Twitch using a 0-frame WebGL2 shader.
 // @author       EndzE
 // @license      MIT
@@ -21,8 +21,8 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
 // @run-at       document-idle
-// @downloadURL  https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-flashbang-defender.user.js
-// @updateURL    https://raw.githubusercontent.com/EndzE/userscripts/main/youtube-flashbang-defender.user.js
+// @downloadURL  https://raw.githubusercontent.com/EndzE/userscripts/main/flashbang-defender.user.js
+// @updateURL    https://raw.githubusercontent.com/EndzE/userscripts/main/flashbang-defender.user.js
 // ==/UserScript==
 
 (function () {
