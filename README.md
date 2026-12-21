@@ -28,6 +28,12 @@ Adds a top-right toggle button on game cards to dim or undim them, preserving hi
 - **File:** [`givee-club-card-dimmer.user.js`](givee-club-card-dimmer.user.js)
 - **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/givee-club-card-dimmer.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/604854-givee-club-card-dimmer)
 
+### Twitch - AutoUnfollower
+Automates unfollowing Twitch channels on the following directory with per-card exception buttons, native Twitch styling, and reliable pagination detection.
+
+- **File:** [`twitch-autounfollower.user.js`](twitch-autounfollower.user.js)
+- **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/twitch-autounfollower.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/612176-twitch-autounfollower)
+
 ### YouTube - Commenter Subscribers
 Displays the commenter's subscriber count next to their username on YouTube.
 
