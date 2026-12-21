@@ -28,6 +28,12 @@ Adds a top-right toggle button on game cards to dim or undim them, preserving hi
 - **File:** [`givee-club-card-dimmer.user.js`](givee-club-card-dimmer.user.js)
 - **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/givee-club-card-dimmer.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/604854-givee-club-card-dimmer)
 
+### Steam - Ban Date Calculator
+Hover over "day(s) since last ban" on Steam profiles to see the estimated ban date across all 30 Steam languages.
+
+- **File:** [`steam-ban-date-calculator.user.js`](steam-ban-date-calculator.user.js)
+- **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/steam-ban-date-calculator.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/612209-steam-ban-date-calculator)
+
 ### Twitch - AutoUnfollower
 Automates unfollowing Twitch channels on the following directory with per-card exception buttons, native Twitch styling, and reliable pagination detection.
 
