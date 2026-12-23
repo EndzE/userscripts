@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      2.1.0
+// @version      2.1.1
 // @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube and Twitch using a 0-frame WebGL2 shader.
 // @author       EndzE
 // @license      MIT
@@ -2428,8 +2428,8 @@ html[dark] #fbd-green-dot {
     function activateOverlayVisibility() {
         if (isOverlayVisible || !glCanvas || !activeVideo) return;
         glCanvas.style.display = "block";
-        // Keep opacity > 0 (0.001 rounds to 0 in 8-bit) so Chromium never pauses video decoding/rVFC
-        activeVideo.style.opacity = "0.001";
+        // Opaque alpha:false canvas fully covers <video> on both Twitch and YouTube;
+        // keeping native opacity:1 lets Chromium's Viz occlusion-cull <video> instead of alpha-blending an opacity:0.001 layer.
         isOverlayVisible = true;
     }
 
