@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      2.0.2
+// @version      2.1.0
 // @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube and Twitch using a 0-frame WebGL2 shader.
 // @author       EndzE
 // @license      MIT
@@ -622,6 +622,862 @@ void main() {
     // Disabled: desynchronized causes D3D11/DWM swapchain stall spikes on desktop displays
     const USE_DESYNCHRONIZED = false;
 
+    // --- OffscreenCanvas + MediaStreamTrackProcessor Worker Pipeline State ---
+    // Offloads WebGL2 rendering + compositor commits off the main thread (eliminates main-thread jank drops on Twitch)
+    let useWorkerMode = false;
+    let workerFailed = false;
+    let renderWorker = null;
+    let renderWorkerUrl = null;
+    let workerSessionId = 0;
+    let workerStreamId = 0;
+    let captureStream = null;
+    let captureVideoTrack = null;
+    let workerStreamAttached = false;
+    let lastSentWorkerLayoutKey = "";
+
+    function canUseWorkerPipeline() {
+        return (
+            IS_TWITCH &&
+            !workerFailed &&
+            typeof Worker === "function" &&
+            typeof OffscreenCanvas === "function" &&
+            typeof HTMLCanvasElement !== "undefined" &&
+            typeof HTMLCanvasElement.prototype.transferControlToOffscreen === "function" &&
+            typeof MediaStreamTrackProcessor === "function" &&
+            typeof VideoFrame === "function" &&
+            typeof HTMLMediaElement !== "undefined" &&
+            typeof HTMLMediaElement.prototype.captureStream === "function"
+        );
+    }
+
+    const WORKER_RENDERER_SRC = `"use strict";
+let offscreen = null;
+let gl = null;
+let glVao = null;
+let progPass1 = null;
+let pass1Programs = Object.create(null);
+let progPass2 = null;
+let progPass3 = null;
+let programsReady = false;
+let isContextLost = false;
+let webglFailed = false;
+
+let vertPass1Src = "";
+let vertPass2Src = "";
+let fragPass2Src = "";
+let vertPass3Src = "";
+let fragPass3Src = "";
+let pass1Sources = Object.create(null);
+let currentPass1Grid = 3;
+let autoSensitivity = 0.5;
+let useDesynchronized = false;
+
+let locDtMs = null;
+let locResetState = null;
+let locSensitivity = null;
+let locUvScale = null;
+
+let videoTex = null;
+let downTex = [null, null];
+let downFbo = [null, null];
+let downReadIdx = 0;
+let downWriteIdx = 1;
+let stateTex = [null, null];
+let stateFbo = [null, null];
+let stateReadIdx = 0;
+let stateWriteIdx = 1;
+
+let lastSentReset = -1;
+let lastUploadedSensitivity = NaN;
+let uvScaleX = 1.0;
+let uvScaleY = 1.0;
+let lastUploadedUvScaleX = NaN;
+let lastUploadedUvScaleY = NaN;
+let uvContain = false;
+let vpX = 0;
+let vpY = 0;
+let vpW = 1;
+let vpH = 1;
+let targetW = 1;
+let targetH = 1;
+
+let needsStateReset = true;
+let lastFrameTime = 0;
+let hasEmittedFirstFrame = false;
+let currentSessionId = 0;
+let currentStreamId = 0;
+let activeReader = null;
+let lastFrameW = 0;
+let lastFrameH = 0;
+
+function compileProgram(context, vertSrc, fragSrc) {
+    const vs = context.createShader(context.VERTEX_SHADER);
+    context.shaderSource(vs, vertSrc);
+    context.compileShader(vs);
+    const fs = context.createShader(context.FRAGMENT_SHADER);
+    context.shaderSource(fs, fragSrc);
+    context.compileShader(fs);
+    const prog = context.createProgram();
+    context.attachShader(prog, vs);
+    context.attachShader(prog, fs);
+    context.linkProgram(prog);
+    const ok = context.getProgramParameter(prog, context.LINK_STATUS);
+    const log = ok ? "" : context.getProgramInfoLog(prog);
+    context.deleteShader(vs);
+    context.deleteShader(fs);
+    if (!ok) {
+        context.deleteProgram(prog);
+        throw new Error("Worker program link error: " + log);
+    }
+    return prog;
+}
+
+function getOrCompilePass1(grid) {
+    if (pass1Programs[grid]) return pass1Programs[grid];
+    const src = pass1Sources[grid] || pass1Sources[3];
+    const prog = compileProgram(gl, vertPass1Src, src);
+    gl.useProgram(prog);
+    gl.uniform1i(gl.getUniformLocation(prog, "uVideo"), 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "uPrevDown"), 1);
+    gl.useProgram(null);
+    pass1Programs[grid] = prog;
+    return prog;
+}
+
+function createVideoTexture(context) {
+    const tex = context.createTexture();
+    context.bindTexture(context.TEXTURE_2D, tex);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MIN_FILTER, context.LINEAR);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MAG_FILTER, context.LINEAR);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_WRAP_S, context.CLAMP_TO_EDGE);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_WRAP_T, context.CLAMP_TO_EDGE);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_BASE_LEVEL, 0);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MAX_LEVEL, 0);
+    return tex;
+}
+
+function createImmutableTexture(context, internalFormat, w, h, filter) {
+    const tex = context.createTexture();
+    context.bindTexture(context.TEXTURE_2D, tex);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MIN_FILTER, filter);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MAG_FILTER, filter);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_WRAP_S, context.CLAMP_TO_EDGE);
+    context.texParameteri(context.TEXTURE_2D, context.TEXTURE_WRAP_T, context.CLAMP_TO_EDGE);
+    context.texStorage2D(context.TEXTURE_2D, 1, internalFormat, w, h);
+    return tex;
+}
+
+function createFbo(context, tex) {
+    const fbo = context.createFramebuffer();
+    context.bindFramebuffer(context.FRAMEBUFFER, fbo);
+    context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, tex, 0);
+    const status = context.checkFramebufferStatus(context.FRAMEBUFFER);
+    context.bindFramebuffer(context.FRAMEBUFFER, null);
+    if (status !== context.FRAMEBUFFER_COMPLETE) {
+        context.deleteFramebuffer(fbo);
+        throw new Error("Worker incomplete FBO: " + status);
+    }
+    return fbo;
+}
+
+function destroyResources() {
+    if (gl && !gl.isContextLost()) {
+        try {
+            if (videoTex) gl.deleteTexture(videoTex);
+            if (downTex[0]) gl.deleteTexture(downTex[0]);
+            if (downTex[1]) gl.deleteTexture(downTex[1]);
+            if (downFbo[0]) gl.deleteFramebuffer(downFbo[0]);
+            if (downFbo[1]) gl.deleteFramebuffer(downFbo[1]);
+            if (stateTex[0]) gl.deleteTexture(stateTex[0]);
+            if (stateTex[1]) gl.deleteTexture(stateTex[1]);
+            if (stateFbo[0]) gl.deleteFramebuffer(stateFbo[0]);
+            if (stateFbo[1]) gl.deleteFramebuffer(stateFbo[1]);
+            const seen = new Set();
+            for (const k of Object.keys(pass1Programs)) {
+                if (pass1Programs[k]) { gl.deleteProgram(pass1Programs[k]); seen.add(pass1Programs[k]); }
+            }
+            if (progPass1 && !seen.has(progPass1)) gl.deleteProgram(progPass1);
+            if (progPass2) gl.deleteProgram(progPass2);
+            if (progPass3) gl.deleteProgram(progPass3);
+            if (glVao) gl.deleteVertexArray(glVao);
+        } catch { }
+    }
+    glVao = null;
+    progPass1 = progPass2 = progPass3 = null;
+    pass1Programs = Object.create(null);
+    programsReady = false;
+    videoTex = null;
+    downTex = [null, null];
+    downFbo = [null, null];
+    stateTex = [null, null];
+    stateFbo = [null, null];
+    locDtMs = locResetState = locSensitivity = locUvScale = null;
+    lastSentReset = -1;
+    lastUploadedSensitivity = NaN;
+    lastUploadedUvScaleX = NaN;
+    lastUploadedUvScaleY = NaN;
+}
+
+function initResources() {
+    if (!gl) return false;
+    try {
+        programsReady = false;
+        pass1Programs = Object.create(null);
+        glVao = gl.createVertexArray();
+        gl.bindVertexArray(glVao);
+
+        progPass1 = getOrCompilePass1(currentPass1Grid);
+        progPass2 = compileProgram(gl, vertPass2Src, fragPass2Src);
+        progPass3 = compileProgram(gl, vertPass3Src, fragPass3Src);
+
+        gl.useProgram(progPass2);
+        gl.uniform1i(gl.getUniformLocation(progPass2, "uCurrDown"), 1);
+        gl.uniform1i(gl.getUniformLocation(progPass2, "uPrevState"), 2);
+        locDtMs = gl.getUniformLocation(progPass2, "uDtMs");
+        locResetState = gl.getUniformLocation(progPass2, "uResetState");
+        locSensitivity = gl.getUniformLocation(progPass2, "uSensitivity");
+        gl.uniform1f(locSensitivity, autoSensitivity);
+        lastUploadedSensitivity = autoSensitivity;
+
+        gl.useProgram(progPass3);
+        gl.uniform1i(gl.getUniformLocation(progPass3, "uVideo"), 0);
+        gl.uniform1i(gl.getUniformLocation(progPass3, "uState"), 2);
+        locUvScale = gl.getUniformLocation(progPass3, "uUvScale");
+        gl.uniform2f(locUvScale, uvScaleX, uvScaleY);
+        lastUploadedUvScaleX = uvScaleX;
+        lastUploadedUvScaleY = uvScaleY;
+        gl.useProgram(null);
+
+        videoTex = createVideoTexture(gl);
+        downTex[0] = createImmutableTexture(gl, gl.RGBA8, 32, 18, gl.NEAREST);
+        downTex[1] = createImmutableTexture(gl, gl.RGBA8, 32, 18, gl.NEAREST);
+        downFbo[0] = createFbo(gl, downTex[0]);
+        downFbo[1] = createFbo(gl, downTex[1]);
+
+        const initState = new Uint32Array([0x3F800000, 0, 0, 0]);
+        stateTex[0] = createImmutableTexture(gl, gl.RGBA32UI, 1, 1, gl.NEAREST);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, initState);
+        stateTex[1] = createImmutableTexture(gl, gl.RGBA32UI, 1, 1, gl.NEAREST);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, initState);
+        stateFbo[0] = createFbo(gl, stateTex[0]);
+        stateFbo[1] = createFbo(gl, stateTex[1]);
+
+        downReadIdx = 0;
+        downWriteIdx = 1;
+        stateReadIdx = 0;
+        stateWriteIdx = 1;
+        needsStateReset = true;
+        lastSentReset = -1;
+
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, stateTex[0]);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, downTex[0]);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, videoTex);
+
+        gl.clearColor(0.0, 0.0, 0.0, 1.0);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+
+        programsReady = true;
+        return true;
+    } catch (err) {
+        webglFailed = true;
+        destroyResources();
+        self.postMessage({ type: "fatalError", reason: String(err) });
+        return false;
+    }
+}
+
+function releaseIdleVram() {
+    if (!offscreen || !gl || isContextLost) return;
+    try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    } catch { }
+    if (offscreen.width !== 1 || offscreen.height !== 1) {
+        offscreen.width = 1;
+        offscreen.height = 1;
+    }
+    targetW = 1;
+    targetH = 1;
+}
+
+function renderVideoFrame(frame, allowWhenPaused, nowTs, displayOnly) {
+    try {
+        if (!gl || !programsReady || isContextLost || webglFailed) return;
+        const fw = frame.displayWidth || frame.codedWidth || 0;
+        const fh = frame.displayHeight || frame.codedHeight || 0;
+        if (fw > 0 && fh > 0 && (fw !== lastFrameW || fh !== lastFrameH)) {
+            lastFrameW = fw;
+            lastFrameH = fh;
+            self.postMessage({ type: "videoSize", w: fw, h: fh });
+        }
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+
+        if (!displayOnly) {
+            const ts = nowTs || performance.now();
+            const dtMs = (!allowWhenPaused && lastFrameTime > 0)
+                ? Math.min(Math.max(ts - lastFrameTime, 0), 250)
+                : 16.67;
+            lastFrameTime = allowWhenPaused ? 0 : ts;
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, downFbo[downWriteIdx]);
+            gl.viewport(0, 0, 32, 18);
+            gl.useProgram(progPass1);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, downTex[downWriteIdx]);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, stateFbo[stateWriteIdx]);
+            gl.viewport(0, 0, 1, 1);
+            gl.useProgram(progPass2);
+            gl.uniform1f(locDtMs, dtMs);
+
+            const resetInt = needsStateReset ? 1 : 0;
+            if (resetInt !== lastSentReset) {
+                gl.uniform1i(locResetState, resetInt);
+                lastSentReset = resetInt;
+            }
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            needsStateReset = false;
+
+            const tmpDown = downReadIdx;
+            downReadIdx = downWriteIdx;
+            downWriteIdx = tmpDown;
+
+            const tmpState = stateReadIdx;
+            stateReadIdx = stateWriteIdx;
+            stateWriteIdx = tmpState;
+
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, stateTex[stateReadIdx]);
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (uvContain) gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.viewport(vpX, vpY, vpW, vpH);
+        gl.useProgram(progPass3);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        if (!hasEmittedFirstFrame) {
+            hasEmittedFirstFrame = true;
+            self.postMessage({ type: "firstFrame", sessionId: currentSessionId });
+        }
+    } catch (err) {
+        webglFailed = true;
+        self.postMessage({ type: "fatalError", reason: String(err) });
+    } finally {
+        try { frame.close(); } catch { }
+    }
+}
+
+async function cancelActiveReader() {
+    const r = activeReader;
+    activeReader = null;
+    if (r) {
+        try { await r.cancel(); } catch { }
+        try { r.releaseLock(); } catch { }
+    }
+}
+
+async function pumpReadable(readable, myStreamId) {
+    await cancelActiveReader();
+    if (myStreamId !== currentStreamId) {
+        try { await readable.cancel(); } catch { }
+        return;
+    }
+    let reader = null;
+    try {
+        reader = readable.getReader();
+        activeReader = reader;
+        while (myStreamId === currentStreamId) {
+            const res = await reader.read();
+            if (!res || res.done) break;
+            const frame = res.value;
+            if (!frame) continue;
+            if (myStreamId !== currentStreamId || isContextLost || webglFailed) {
+                try { frame.close(); } catch { }
+                break;
+            }
+            renderVideoFrame(frame, false, performance.now(), false);
+        }
+    } catch { } finally {
+        if (activeReader === reader) {
+            activeReader = null;
+        }
+        if (reader) {
+            try { await reader.cancel(); } catch { }
+            try { reader.releaseLock(); } catch { }
+        }
+    }
+}
+
+self.onmessage = (e) => {
+    const d = e.data;
+    if (!d) return;
+
+    if (d.cmd === "init") {
+        offscreen = d.offscreen;
+        vertPass1Src = d.vertPass1;
+        vertPass2Src = d.vertPass2;
+        fragPass2Src = d.fragPass2;
+        vertPass3Src = d.vertPass3;
+        fragPass3Src = d.fragPass3;
+        pass1Sources = d.pass1Sources;
+        currentPass1Grid = d.pass1Grid;
+        autoSensitivity = d.autoSensitivity;
+        useDesynchronized = Boolean(d.useDesynchronized);
+
+        offscreen.addEventListener("webglcontextlost", (ev) => {
+            ev.preventDefault();
+            isContextLost = true;
+            programsReady = false;
+            currentStreamId++;
+            cancelActiveReader();
+            self.postMessage({ type: "contextLost" });
+        }, false);
+
+        offscreen.addEventListener("webglcontextrestored", () => {
+            isContextLost = false;
+            webglFailed = false;
+            if (initResources()) {
+                self.postMessage({ type: "contextRestored" });
+            }
+        }, false);
+
+        gl = offscreen.getContext("webgl2", {
+            alpha: false,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            premultipliedAlpha: false,
+            preserveDrawingBuffer: false,
+            powerPreference: "low-power",
+            desynchronized: useDesynchronized
+        });
+
+        if (!gl) {
+            webglFailed = true;
+            self.postMessage({ type: "fatalError", reason: "No WebGL2 in Worker" });
+            return;
+        }
+
+        if (initResources()) {
+            self.postMessage({ type: "ready" });
+        }
+        return;
+    }
+
+    if (d.cmd === "resize") {
+        if (!offscreen) return;
+        const w = Math.max(1, d.width | 0);
+        const h = Math.max(1, d.height | 0);
+        if (w !== targetW || h !== targetH || offscreen.width !== w || offscreen.height !== h) {
+            offscreen.width = w;
+            offscreen.height = h;
+            targetW = w;
+            targetH = h;
+        }
+        vpX = d.vpX;
+        vpY = d.vpY;
+        vpW = d.vpW;
+        vpH = d.vpH;
+        uvScaleX = d.uvScaleX;
+        uvScaleY = d.uvScaleY;
+        uvContain = Boolean(d.uvContain);
+        if (gl && programsReady && progPass3 && (uvScaleX !== lastUploadedUvScaleX || uvScaleY !== lastUploadedUvScaleY)) {
+            gl.useProgram(progPass3);
+            gl.uniform2f(locUvScale, uvScaleX, uvScaleY);
+            lastUploadedUvScaleX = uvScaleX;
+            lastUploadedUvScaleY = uvScaleY;
+        }
+        return;
+    }
+
+    if (d.cmd === "attachStream") {
+        currentSessionId = d.sessionId;
+        currentStreamId = d.streamId;
+        if (d.resetFirstFrame) hasEmittedFirstFrame = false;
+        pumpReadable(d.readable, d.streamId);
+        return;
+    }
+
+    if (d.cmd === "detachStream") {
+        currentStreamId++;
+        cancelActiveReader();
+        lastFrameTime = 0;
+        if (d.resetState) {
+            needsStateReset = true;
+            hasEmittedFirstFrame = false;
+        }
+        if (d.freeVram) {
+            hasEmittedFirstFrame = false;
+            releaseIdleVram();
+        }
+        return;
+    }
+
+    if (d.cmd === "singleFrame") {
+        currentSessionId = d.sessionId;
+        if (d.frame) {
+            renderVideoFrame(d.frame, Boolean(d.allowWhenPaused), d.now, false);
+        }
+        return;
+    }
+
+    if (d.cmd === "redrawDisplay") {
+        if (d.frame) {
+            renderVideoFrame(d.frame, true, performance.now(), true);
+        }
+        return;
+    }
+
+    if (d.cmd === "setSensitivity") {
+        autoSensitivity = d.value;
+        if (gl && programsReady && !isContextLost && !webglFailed && progPass2 && locSensitivity && autoSensitivity !== lastUploadedSensitivity) {
+            gl.useProgram(progPass2);
+            gl.uniform1f(locSensitivity, autoSensitivity);
+            gl.useProgram(null);
+            lastUploadedSensitivity = autoSensitivity;
+        }
+        return;
+    }
+
+    if (d.cmd === "setPass1Grid") {
+        currentPass1Grid = d.value;
+        needsStateReset = true;
+        if (gl && programsReady && !isContextLost && !webglFailed) {
+            try {
+                progPass1 = getOrCompilePass1(currentPass1Grid);
+            } catch (err) {
+                webglFailed = true;
+                self.postMessage({ type: "fatalError", reason: String(err) });
+            }
+        }
+        return;
+    }
+
+    if (d.cmd === "resetState") {
+        needsStateReset = true;
+        lastFrameTime = 0;
+        return;
+    }
+
+    if (d.cmd === "destroy") {
+        currentStreamId++;
+        cancelActiveReader();
+        destroyResources();
+        if (gl) {
+            try {
+                const ext = gl.getExtension("WEBGL_lose_context");
+                if (ext) ext.loseContext();
+            } catch { }
+            gl = null;
+        }
+        offscreen = null;
+    }
+};`;
+
+    function stopCaptureTracks() {
+        workerStreamAttached = false;
+        if (captureVideoTrack) {
+            try { captureVideoTrack.stop(); } catch { }
+            captureVideoTrack = null;
+        }
+        if (captureStream) {
+            try {
+                const tracks = captureStream.getTracks();
+                for (let i = 0; i < tracks.length; i++) {
+                    try { tracks[i].stop(); } catch { }
+                }
+            } catch { }
+            captureStream = null;
+        }
+    }
+
+    function detachWorkerStream(freeVram, resetState) {
+        stopCaptureTracks();
+        if (renderWorker) {
+            try {
+                renderWorker.postMessage({
+                    cmd: "detachStream",
+                    freeVram: Boolean(freeVram),
+                    resetState: Boolean(resetState)
+                });
+            } catch { }
+        }
+        if (freeVram) {
+            cachedTargetW = 1;
+            cachedTargetH = 1;
+            lastSentWorkerLayoutKey = "";
+            layoutDirty = true;
+        }
+    }
+
+    function destroyWorker() {
+        stopCaptureTracks();
+        if (renderWorker) {
+            try { renderWorker.postMessage({ cmd: "destroy" }); } catch { }
+            try { renderWorker.terminate(); } catch { }
+            renderWorker = null;
+        }
+        if (renderWorkerUrl) {
+            try { URL.revokeObjectURL(renderWorkerUrl); } catch { }
+            renderWorkerUrl = null;
+        }
+        useWorkerMode = false;
+        lastSentWorkerLayoutKey = "";
+    }
+
+    function fallbackFromWorkerToMainThread() {
+        destroyWorker();
+        workerFailed = true;
+        if (glCanvas) {
+            try { glCanvas.remove(); } catch { }
+            glCanvas = null;
+        }
+        if (activeVideo && activeVideo.style.opacity) {
+            activeVideo.style.opacity = "";
+        }
+        isContextLost = false;
+        webglFailed = false;
+        hasRenderedFrame = false;
+        isOverlayVisible = false;
+        cachedTargetW = 0;
+        cachedTargetH = 0;
+        resetLayoutCaches();
+        if (popupEl) updatePopupUI();
+        if (isRuntimeActive && isEnabled && currentMode === "auto" && activeVideo && activeVideo.isConnected) {
+            applyFilterState();
+        }
+    }
+
+    function resetWorkerState() {
+        needsStateReset = true;
+        lastFrameTime = 0;
+        if (useWorkerMode && renderWorker) {
+            try { renderWorker.postMessage({ cmd: "resetState" }); } catch { }
+        }
+    }
+
+    function sendSingleFrameToWorker(video, allowWhenPaused, displayOnly) {
+        if (!useWorkerMode || !renderWorker || !video || video !== activeVideo || isContextLost || webglFailed) return false;
+        if (!isRuntimeActive || !isEnabled || currentMode !== "auto" || !video.isConnected) return false;
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
+        if (layoutDirty || video.videoWidth !== cachedVideoW || video.videoHeight !== cachedVideoH) {
+            if (!syncCanvasLayout()) return false;
+        }
+        let vf = null;
+        try {
+            vf = new VideoFrame(video);
+            renderWorker.postMessage({
+                cmd: displayOnly ? "redrawDisplay" : "singleFrame",
+                frame: vf,
+                allowWhenPaused: Boolean(allowWhenPaused),
+                now: performance.now(),
+                sessionId: workerSessionId
+            }, [vf]);
+            return true;
+        } catch {
+            if (vf) try { vf.close(); } catch { }
+            return false;
+        }
+    }
+
+    function attachWorkerStream(video) {
+        if (
+            !useWorkerMode ||
+            !renderWorker ||
+            !isRuntimeActive ||
+            !isEnabled ||
+            currentMode !== "auto" ||
+            !video ||
+            video !== activeVideo ||
+            !video.isConnected ||
+            webglFailed ||
+            isContextLost ||
+            document.hidden ||
+            !isIntersecting ||
+            video.paused ||
+            video.ended
+        ) {
+            return false;
+        }
+
+        // DRM / EME video cannot be captured via captureStream()
+        if (video.mediaKeys) {
+            fallbackFromWorkerToMainThread();
+            return false;
+        }
+
+        if (workerStreamAttached && captureVideoTrack && captureVideoTrack.readyState === "live") {
+            return true;
+        }
+
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+            return false;
+        }
+
+        if (layoutDirty || video.videoWidth !== cachedVideoW || video.videoHeight !== cachedVideoH) {
+            if (!syncCanvasLayout()) return false;
+        }
+
+        stopCaptureTracks();
+
+        try {
+            const stream = video.captureStream();
+            // Immediately release any audio capture tracks so browser audio stays untouched
+            const audioTracks = stream.getAudioTracks();
+            for (let i = 0; i < audioTracks.length; i++) {
+                try { audioTracks[i].stop(); } catch { }
+                try { stream.removeTrack(audioTracks[i]); } catch { }
+            }
+
+            const vTrack = stream.getVideoTracks()[0];
+            if (!vTrack) {
+                if (video.readyState >= 3) {
+                    fallbackFromWorkerToMainThread();
+                }
+                return false;
+            }
+
+            const processor = new MediaStreamTrackProcessor({ track: vTrack, maxBufferSize: 1 });
+            captureStream = stream;
+            captureVideoTrack = vTrack;
+            workerStreamAttached = true;
+
+            vTrack.addEventListener("ended", () => {
+                if (captureVideoTrack !== vTrack) return;
+                workerStreamAttached = false;
+                captureVideoTrack = null;
+                captureStream = null;
+                if (isRuntimeActive && isEnabled && currentMode === "auto" && activeVideo === video && !video.paused && !video.ended && !document.hidden && isIntersecting) {
+                    setTimeout(() => {
+                        if (activeVideo === video && useWorkerMode) {
+                            attachWorkerStream(video);
+                        }
+                    }, 50);
+                }
+            }, { once: true });
+
+            workerStreamId++;
+            renderWorker.postMessage({
+                cmd: "attachStream",
+                readable: processor.readable,
+                streamId: workerStreamId,
+                sessionId: workerSessionId,
+                resetFirstFrame: !hasRenderedFrame
+            }, [processor.readable]);
+            return true;
+        } catch {
+            fallbackFromWorkerToMainThread();
+            return false;
+        }
+    }
+
+    function initWorkerCanvas(canvas) {
+        let offscreen = null;
+        let url = null;
+        let worker = null;
+        try {
+            offscreen = canvas.transferControlToOffscreen();
+            url = URL.createObjectURL(new Blob([WORKER_RENDERER_SRC], { type: "application/javascript" }));
+            worker = new Worker(url);
+
+            worker.onerror = () => {
+                fallbackFromWorkerToMainThread();
+            };
+
+            worker.onmessage = (e) => {
+                const msg = e.data;
+                if (!msg || worker !== renderWorker) return;
+
+                if (msg.type === "firstFrame") {
+                    if (msg.sessionId === workerSessionId && isRuntimeActive && isEnabled && currentMode === "auto" && activeVideo) {
+                        hasRenderedFrame = true;
+                        activateOverlayVisibility();
+                    }
+                    return;
+                }
+                if (msg.type === "videoSize") {
+                    if (msg.w !== cachedVideoW || msg.h !== cachedVideoH) {
+                        layoutDirty = true;
+                        if (activeVideo && !activeVideo.paused) {
+                            syncCanvasLayout();
+                        }
+                    }
+                    return;
+                }
+                if (msg.type === "contextLost") {
+                    isContextLost = true;
+                    stopCaptureTracks();
+                    deactivateOverlayVisibility(false);
+                    return;
+                }
+                if (msg.type === "contextRestored") {
+                    isContextLost = false;
+                    webglFailed = false;
+                    layoutDirty = true;
+                    cachedTargetW = 0;
+                    cachedTargetH = 0;
+                    lastSentWorkerLayoutKey = "";
+                    if (isRuntimeActive && isEnabled && currentMode === "auto" && activeVideo) {
+                        syncCanvasLayout();
+                        if (activeVideo.paused && activeVideo.readyState >= 2) {
+                            sendSingleFrameToWorker(activeVideo, true, false);
+                        } else {
+                            attachWorkerStream(activeVideo);
+                        }
+                    }
+                    return;
+                }
+                if (msg.type === "fatalError") {
+                    fallbackFromWorkerToMainThread();
+                }
+            };
+
+            const pass1Sources = Object.create(null);
+            for (let i = 0; i < PASS1_GRID_OPTIONS.length; i++) {
+                const g = PASS1_GRID_OPTIONS[i];
+                pass1Sources[g] = buildPass1FragSrc(g);
+            }
+
+            renderWorker = worker;
+            renderWorkerUrl = url;
+            useWorkerMode = true;
+            lastSentWorkerLayoutKey = "";
+
+            worker.postMessage({
+                cmd: "init",
+                offscreen,
+                vertPass1: VERT_PASS1_SRC,
+                vertPass2: VERT_PASS2_SRC,
+                fragPass2: PASS2_FRAG_SRC,
+                vertPass3: VERT_PASS3_SRC,
+                fragPass3: PASS3_FRAG_SRC,
+                pass1Sources,
+                pass1Grid,
+                autoSensitivity,
+                useDesynchronized: USE_DESYNCHRONIZED
+            }, [offscreen]);
+
+            if (popupEl) updatePopupUI();
+            return true;
+        } catch {
+            if (worker) try { worker.terminate(); } catch { }
+            if (url) try { URL.revokeObjectURL(url); } catch { }
+            renderWorker = null;
+            renderWorkerUrl = null;
+            useWorkerMode = false;
+            workerFailed = true;
+            return false;
+        }
+    }
+
     // --- WebGL2 Setup & Teardown ---
     function cancelCompilePoll() {
         if (compilePollRafId !== null) {
@@ -657,6 +1513,13 @@ void main() {
     }
 
     function uploadSensitivityUniforms() {
+        if (useWorkerMode) {
+            if (!renderWorker || isContextLost || webglFailed) return;
+            if (autoSensitivity === lastUploadedSensitivity) return;
+            try { renderWorker.postMessage({ cmd: "setSensitivity", value: autoSensitivity }); } catch { }
+            lastUploadedSensitivity = autoSensitivity;
+            return;
+        }
         if (!gl || !programsReady || isContextLost || webglFailed) return;
         if (autoSensitivity === lastUploadedSensitivity) return;
         if (progPass2 && locSensitivity) {
@@ -713,6 +1576,14 @@ void main() {
 
     function applyPass1Grid() {
         needsStateReset = true;
+        if (useWorkerMode) {
+            if (!renderWorker || isContextLost || webglFailed) return;
+            try { renderWorker.postMessage({ cmd: "setPass1Grid", value: pass1Grid }); } catch { }
+            if (isEnabled && currentMode === "auto" && activeVideo && activeVideo.paused && activeVideo.readyState >= 2) {
+                sendSingleFrameToWorker(activeVideo, true, false);
+            }
+            return;
+        }
         if (!gl || isContextLost || webglFailed || !programsReady) return;
         const nextProg = compileAndBindPass1Program(pass1Grid);
         if (!nextProg) return;
@@ -1482,10 +2353,22 @@ html[dark] #fbd-green-dot {
     }
 
     function ensureWebGLCanvas() {
-        if (glCanvas && gl) return true;
+        if (useWorkerMode && glCanvas && renderWorker) return true;
+        if (!useWorkerMode && glCanvas && gl) return true;
         if (webglFailed) return false;
 
         ensureStyles();
+
+        if (canUseWorkerPipeline()) {
+            const wCanvas = document.createElement("canvas");
+            wCanvas.id = "fbd-webgl-canvas";
+            wCanvas.setAttribute("aria-hidden", "true");
+            if (initWorkerCanvas(wCanvas)) {
+                glCanvas = wCanvas;
+                return true;
+            }
+        }
+
         glCanvas = document.createElement("canvas");
         glCanvas.id = "fbd-webgl-canvas";
         glCanvas.setAttribute("aria-hidden", "true");
@@ -1514,6 +2397,7 @@ html[dark] #fbd-green-dot {
     }
 
     function destroyWebGLCanvas() {
+        destroyWorker();
         destroyWebGLResources();
         if (gl) {
             try {
@@ -1550,6 +2434,7 @@ html[dark] #fbd-green-dot {
     }
 
     function deactivateOverlayVisibility(freeVram) {
+        workerSessionId++;
         if (glCanvas && isOverlayVisible) {
             glCanvas.style.display = "none";
         }
@@ -1559,7 +2444,11 @@ html[dark] #fbd-green-dot {
         isOverlayVisible = false;
         hasRenderedFrame = false;
         if (freeVram) {
-            releaseIdleVram();
+            if (useWorkerMode) {
+                detachWorkerStream(true, true);
+            } else {
+                releaseIdleVram();
+            }
         }
     }
 
@@ -1714,6 +2603,36 @@ html[dark] #fbd-green-dot {
             }
         }
 
+        const sizeChanged = (targetW !== cachedTargetW || targetH !== cachedTargetH);
+
+        if (useWorkerMode) {
+            const layoutKey = `${targetW}|${targetH}|${vpX}|${vpY}|${vpW}|${vpH}|${uvScaleX}|${uvScaleY}|${uvContain ? 1 : 0}`;
+            if (layoutKey !== lastSentWorkerLayoutKey && renderWorker) {
+                try {
+                    renderWorker.postMessage({
+                        cmd: "resize",
+                        width: targetW,
+                        height: targetH,
+                        vpX,
+                        vpY,
+                        vpW,
+                        vpH,
+                        uvScaleX,
+                        uvScaleY,
+                        uvContain
+                    });
+                    lastSentWorkerLayoutKey = layoutKey;
+                } catch { }
+            }
+            cachedTargetW = targetW;
+            cachedTargetH = targetH;
+            layoutDirty = false;
+            if (sizeChanged && hasRenderedFrame && activeVideo.paused && activeVideo.readyState >= 2) {
+                sendSingleFrameToWorker(activeVideo, true, true);
+            }
+            return true;
+        }
+
         if (gl && programsReady && progPass3 && (uvScaleX !== lastUploadedUvScaleX || uvScaleY !== lastUploadedUvScaleY)) {
             gl.useProgram(progPass3);
             gl.uniform2f(locUvScale, uvScaleX, uvScaleY);
@@ -1721,7 +2640,6 @@ html[dark] #fbd-green-dot {
             lastUploadedUvScaleY = uvScaleY;
         }
 
-        const sizeChanged = (targetW !== cachedTargetW || targetH !== cachedTargetH);
         if (sizeChanged) {
             glCanvas.width = targetW;
             glCanvas.height = targetH;
@@ -2050,6 +2968,9 @@ html[dark] #fbd-green-dot {
     }
 
     function cancelFrameLoop() {
+        if (useWorkerMode) {
+            detachWorkerStream(false, false);
+        }
         if (frameHandle !== null && activeVideo) {
             if (isUsingVfc && typeof activeVideo.cancelVideoFrameCallback === "function") {
                 activeVideo.cancelVideoFrameCallback(frameHandle);
@@ -2096,7 +3017,6 @@ html[dark] #fbd-green-dot {
             !isEnabled ||
             currentMode !== "auto" ||
             video !== activeVideo ||
-            frameHandle !== null ||
             webglFailed ||
             isContextLost ||
             document.hidden ||
@@ -2104,6 +3024,15 @@ html[dark] #fbd-green-dot {
             video.paused ||
             video.ended
         ) {
+            return;
+        }
+        if (useWorkerMode || (!gl && canUseWorkerPipeline())) {
+            if (ensureWebGLCanvas() && useWorkerMode) {
+                attachWorkerStream(video);
+                return;
+            }
+        }
+        if (frameHandle !== null) {
             return;
         }
         if (videoSupportsVfc) {
@@ -2132,8 +3061,7 @@ html[dark] #fbd-green-dot {
 
     function onVideoEmptied() {
         webglFailed = false;
-        needsStateReset = true;
-        lastFrameTime = 0;
+        resetWorkerState();
         lastPresentedFrames = -1;
         lastVideoTime = -1;
         lastVideoSrc = "";
@@ -2142,12 +3070,15 @@ html[dark] #fbd-green-dot {
     }
 
     function onVideoSeeked() {
-        needsStateReset = true;
-        lastFrameTime = 0;
+        resetWorkerState();
         lastPresentedFrames = -1;
         lastVideoTime = -1;
         if (isEnabled && currentMode === "auto" && activeVideo && activeVideo.paused && activeVideo.readyState >= 2) {
-            renderFrame(activeVideo, true, performance.now());
+            if (useWorkerMode) {
+                sendSingleFrameToWorker(activeVideo, true, false);
+            } else {
+                renderFrame(activeVideo, true, performance.now());
+            }
         }
     }
 
@@ -2157,7 +3088,7 @@ html[dark] #fbd-green-dot {
             if (curSrc && curSrc !== lastVideoSrc) {
                 lastVideoSrc = curSrc;
                 webglFailed = false;
-                needsStateReset = true;
+                resetWorkerState();
             }
         }
         if (isButtonPage() && (!wrapperEl || !wrapperEl.isConnected || wrapperEl.closest("[hidden]"))) {
@@ -2166,6 +3097,12 @@ html[dark] #fbd-green-dot {
         if (isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
             layoutDirty = true;
             if (activeVideo.paused && activeVideo.readyState >= 2) {
+                if (useWorkerMode || (!gl && canUseWorkerPipeline())) {
+                    if (ensureWebGLCanvas() && useWorkerMode) {
+                        sendSingleFrameToWorker(activeVideo, true, false);
+                        return;
+                    }
+                }
                 renderFrame(activeVideo, true, performance.now());
             } else {
                 scheduleNextFrame(activeVideo);
@@ -2175,6 +3112,9 @@ html[dark] #fbd-green-dot {
 
     function stopAutoPipeline(freeVram) {
         cancelCompilePoll();
+        if (useWorkerMode) {
+            detachWorkerStream(freeVram, true);
+        }
         cancelFrameLoop();
         if (layoutRafId !== null) {
             cancelAnimationFrame(layoutRafId);
@@ -2205,11 +3145,24 @@ html[dark] #fbd-green-dot {
         } else {
             clearVideoFilter(activeVideo);
             if (!webglFailed && !isContextLost) {
-                needsStateReset = true;
-                lastFrameTime = 0;
+                workerSessionId++;
+                resetWorkerState();
                 lastPresentedFrames = -1;
                 lastVideoTime = -1;
                 layoutDirty = true;
+                if (useWorkerMode || (!gl && canUseWorkerPipeline())) {
+                    if (ensureWebGLCanvas() && useWorkerMode) {
+                        syncCanvasLayout();
+                        if (activeVideo.readyState >= 2) {
+                            if (activeVideo.paused) {
+                                sendSingleFrameToWorker(activeVideo, true, false);
+                            } else {
+                                attachWorkerStream(activeVideo);
+                            }
+                        }
+                        return;
+                    }
+                }
                 if (activeVideo.readyState >= 2) {
                     renderFrame(activeVideo, true, performance.now());
                 }
@@ -2313,7 +3266,7 @@ html[dark] #fbd-green-dot {
             observeVideoRef(video);
             if (isEnabled && currentMode === "manual") {
                 video.style.filter = "brightness(" + manualGain.toFixed(3) + ")";
-            } else if (isEnabled && currentMode === "auto" && frameHandle === null && !webglFailed && !isContextLost) {
+            } else if (isEnabled && currentMode === "auto" && !webglFailed && !isContextLost && (useWorkerMode ? !workerStreamAttached : frameHandle === null)) {
                 scheduleNextFrame(video);
             }
             return;
@@ -2475,7 +3428,8 @@ html[dark] #fbd-green-dot {
         if (gridMetaEl) {
             const cov1080 = ((taps * 4) / 3600 * 100).toFixed(2);
             const cov4k = ((taps * 4) / 14400 * 100).toFixed(2);
-            const suffix = isAuto ? "" : " • Auto mode only";
+            const pipeTag = useWorkerMode ? " • Worker GPU" : "";
+            const suffix = isAuto ? pipeTag : " • Auto mode only";
             gridMetaEl.textContent = `Cell area: ${cov1080}% @ 1080p • ${cov4k}% @ 4K${suffix}`;
         }
 
@@ -2680,9 +3634,13 @@ html[dark] #fbd-green-dot {
                 sliderValEl.textContent = rounded + "%";
                 sliderInputEl.setAttribute("aria-valuetext", rounded + "%");
                 uploadSensitivityUniforms();
-                needsStateReset = true;
+                resetWorkerState();
                 if (activeVideo && activeVideo.paused && activeVideo.readyState >= 2) {
-                    renderFrame(activeVideo, true, performance.now());
+                    if (useWorkerMode) {
+                        sendSingleFrameToWorker(activeVideo, true, false);
+                    } else {
+                        renderFrame(activeVideo, true, performance.now());
+                    }
                 }
             }
         });
@@ -3123,8 +4081,7 @@ html[dark] #fbd-green-dot {
                 disconnectBarObserver();
             }
             webglFailed = false;
-            needsStateReset = true;
-            lastFrameTime = 0;
+            resetWorkerState();
             lastPresentedFrames = -1;
             lastVideoTime = -1;
         }
