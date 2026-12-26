@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Flashbang Defender
 // @namespace    https://github.com/EndzE
-// @version      2.1.1
-// @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube and Twitch using a 0-frame WebGL2 shader.
+// @version      2.2.0
+// @description  Protects your eyes from sudden white flashbangs and bright pages on YouTube, Twitch, and Kick using a 0-frame WebGL2 shader.
 // @author       EndzE
 // @license      MIT
 // @icon         data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%2318181b"/><path fill="none" stroke="%2300e676" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" d="M35 8 13 36h18l-2 20 22-28H33z"/></svg>
@@ -14,10 +14,11 @@
 // @match        https://twitch.tv/*
 // @match        https://clips.twitch.tv/*
 // @match        https://player.twitch.tv/*
+// @match        https://kick.com/*
+// @match        https://www.kick.com/*
+// @match        https://player.kick.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @grant        GM_registerMenuCommand
-// @grant        GM_unregisterMenuCommand
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
 // @run-at       document-idle
@@ -39,13 +40,15 @@
     // --- Platform Detection ---
     const PLATFORM_LIST = [
         { id: "youtube", label: "YouTube" },
-        { id: "twitch", label: "Twitch" }
+        { id: "twitch", label: "Twitch" },
+        { id: "kick", label: "Kick" }
     ];
 
     function detectPlatform() {
         const host = location.hostname.toLowerCase();
         if (host === "youtube.com" || host.endsWith(".youtube.com")) return "youtube";
         if (host === "twitch.tv" || host.endsWith(".twitch.tv")) return "twitch";
+        if (host === "kick.com" || host.endsWith(".kick.com")) return "kick";
         return null;
     }
 
@@ -53,6 +56,8 @@
     if (!PLATFORM) return;
     const IS_YOUTUBE = PLATFORM === "youtube";
     const IS_TWITCH = PLATFORM === "twitch";
+    const IS_KICK = PLATFORM === "kick";
+    const IS_PLAYER_OVERLAY = IS_TWITCH || IS_KICK;
 
     // --- Per-Platform Persistence (always validated, strictly namespaced per platform) ---
     function siteEnabledKey(platformId) {
@@ -589,8 +594,7 @@ void main() {
     let observedBar = null;
     let barSyncQueued = false;
 
-    // Userscript menu & cross-tab listener handles
-    let menuCommandIds = [];
+    // Cross-tab listener handles
     let valueListenerIds = [];
 
     // Cached UI element references
@@ -617,13 +621,14 @@ void main() {
     let platformPills = Object.create(null);
     let activePopupTab = "general"; // "general" | "advanced"
     let isPopupOpen = false;
+    let popupAnchorRect = null;
     let lastBtnStateKey = "";
 
     // Disabled: desynchronized causes D3D11/DWM swapchain stall spikes on desktop displays
     const USE_DESYNCHRONIZED = false;
 
     // --- OffscreenCanvas + MediaStreamTrackProcessor Worker Pipeline State ---
-    // Offloads WebGL2 rendering + compositor commits off the main thread (eliminates main-thread jank drops on Twitch)
+    // Offloads WebGL2 rendering + compositor commits off the main thread (eliminates main-thread jank drops on Twitch & Kick)
     let useWorkerMode = false;
     let workerFailed = false;
     let renderWorker = null;
@@ -637,7 +642,7 @@ void main() {
 
     function canUseWorkerPipeline() {
         return (
-            IS_TWITCH &&
+            IS_PLAYER_OVERLAY &&
             !workerFailed &&
             typeof Worker === "function" &&
             typeof OffscreenCanvas === "function" &&
@@ -1869,9 +1874,11 @@ self.onmessage = (e) => {
     function buildPlatformCSS() {
         const fontFamily = IS_TWITCH
             ? 'var(--font-base, "Inter", "Roobert", "Helvetica Neue", Helvetica, Arial, sans-serif)'
-            : '"Roboto", "Arial", sans-serif';
-        const popupBg = IS_TWITCH ? "rgba(24, 24, 27, 0.98)" : "rgba(28, 28, 28, 0.98)";
-        const canvasInitDim = IS_TWITCH ? "width: 100%; height: 100%;" : "width: 0; height: 0;";
+            : IS_KICK
+                ? 'Inter, "Inter Fallback", system-ui, -apple-system, sans-serif'
+                : '"Roboto", "Arial", sans-serif';
+        const popupBg = IS_PLAYER_OVERLAY ? "rgba(24, 24, 27, 0.98)" : "rgba(28, 28, 28, 0.98)";
+        const canvasInitDim = IS_PLAYER_OVERLAY ? "width: 100%; height: 100%;" : "width: 0; height: 0;";
 
         const buttonCSS = IS_TWITCH ? `
 #fbd-wrapper {
@@ -1928,6 +1935,83 @@ self.onmessage = (e) => {
 #fbd-tooltip {
     position: absolute;
     bottom: calc(100% + 10px);
+    left: 50%;
+    transform: translateX(-50%);
+    background-color: rgba(24, 24, 27, 0.96);
+    color: #efeff1;
+    font-family: ${fontFamily};
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    padding: 5px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.14s ease-in-out, visibility 0.14s;
+    z-index: 99999;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+}
+#fbd-wrapper:hover:not([data-popup-open="true"]) #fbd-tooltip {
+    opacity: 1;
+    visibility: visible;
+}` : IS_KICK ? `
+#fbd-wrapper {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+    margin: 0;
+    flex-shrink: 0;
+}
+#fbd-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+    border-radius: 8px;
+    border: none;
+    background-color: transparent;
+    color: #ffffff;
+    cursor: pointer;
+    padding: 0;
+    margin: 0;
+    box-sizing: border-box;
+    transition: background-color 0.15s ease;
+}
+#fbd-wrapper:hover #fbd-btn {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+#fbd-btn:active {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+#fbd-btn:focus-visible {
+    outline: 2px solid #53fc18;
+    outline-offset: -2px;
+}
+#fbd-green-dot {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: #00e676;
+    box-shadow: 0 0 4px rgba(0, 230, 118, 0.85);
+    pointer-events: none;
+}
+#fbd-btn[aria-pressed="false"] #fbd-green-dot {
+    display: none;
+}
+#fbd-tooltip {
+    position: absolute;
+    bottom: calc(100% + 6px);
     left: 50%;
     transform: translateX(-50%);
     background-color: rgba(24, 24, 27, 0.96);
@@ -2501,8 +2585,8 @@ html[dark] #fbd-green-dot {
             cssHStr = cssH + "px";
             leftStr = (Number.isNaN(leftPx) ? activeVideo.offsetLeft : leftPx) + "px";
             topStr = (Number.isNaN(topPx) ? activeVideo.offsetTop : topPx) + "px";
-        } else if (IS_TWITCH) {
-            // Standard Twitch path: .video-player video fills container via CSS width:100%; height:100%
+        } else if (IS_PLAYER_OVERLAY) {
+            // Standard Twitch & Kick path: player <video> fills its relative container via CSS width:100%; height:100%
             const rect = activeVideo.getBoundingClientRect();
             cssW = rect.width;
             cssH = rect.height;
@@ -2571,7 +2655,7 @@ html[dark] #fbd-green-dot {
             const boxAR = cssW / cssH;
             if (Math.abs(vidAR - boxAR) > 0.01) {
                 if (!cachedObjectFit) {
-                    cachedObjectFit = getComputedStyle(activeVideo).objectFit || (IS_TWITCH ? "contain" : "fill");
+                    cachedObjectFit = getComputedStyle(activeVideo).objectFit || (IS_PLAYER_OVERLAY ? "contain" : "fill");
                 }
                 if (cachedObjectFit === "cover") {
                     if (vidAR > boxAR) {
@@ -2914,19 +2998,117 @@ html[dark] #fbd-green-dot {
         return null;
     }
 
+    // Kick helpers
+    function isKickPlayerVideo(v) {
+        if (!isVideoVisibleInDom(v)) return false;
+        if (v.closest("button")) return false;
+        const src = v.currentSrc || v.src || "";
+        if (src.includes("/animations/")) return false;
+        if (v.parentElement && v.parentElement.classList.contains("opacity-0")) return false;
+        return (
+            v.id === "video-player" ||
+            Boolean(v.closest("#injected-embedded-channel-player-video, #injected-channel-player, [data-player-video-box], .aspect-video-responsive"))
+        );
+    }
+
+    function getKickMainVideo() {
+        const primary = document.getElementById("video-player");
+        if (primary && primary.tagName === "VIDEO" && isKickPlayerVideo(primary)) {
+            return primary;
+        }
+
+        const candidates = document.querySelectorAll(
+            "#injected-embedded-channel-player-video video, #injected-channel-player video, [data-player-video-box] video, .aspect-video-responsive video"
+        );
+        let best = null;
+        let bestScore = -1;
+
+        for (let i = 0; i < candidates.length; i++) {
+            const v = candidates[i];
+            if (!isKickPlayerVideo(v)) continue;
+
+            const area = v.offsetWidth * v.offsetHeight;
+            let score = area;
+            if (v.closest("#injected-embedded-channel-player-video")) score += 1e9;
+            if (!v.paused && v.readyState >= 2) score += 1e8;
+            if (area > 0) score += 1e7;
+
+            if (score > bestScore) {
+                bestScore = score;
+                best = v;
+            }
+        }
+        return best;
+    }
+
+    function findKickControlsBar() {
+        if (activeVideo && activeVideo.isConnected) {
+            const direct = activeVideo.parentElement?.querySelector('[data-controls-bar="true"]');
+            if (direct && direct.isConnected && !direct.closest("[hidden]")) return direct;
+            const player = activeVideo.closest("#injected-embedded-channel-player-video, #injected-channel-player");
+            if (player) {
+                const scoped = player.querySelector('[data-controls-bar="true"]');
+                if (scoped && scoped.isConnected && !scoped.closest("[hidden]")) return scoped;
+            }
+        }
+        const bar = document.querySelector('[data-controls-bar="true"]');
+        return (bar && bar.isConnected && !bar.closest("[hidden]")) ? bar : null;
+    }
+
+    function findKickRightControlsGroup() {
+        const bar = findKickControlsBar();
+        if (bar) {
+            const anchorBtn = bar.querySelector(
+                '[data-testid="video-player-fullscreen"], [data-testid="video-player-pip"], [data-testid="video-player-theatre-mode"], [data-testid="video-player-clip"], [aria-label="Settings"]'
+            );
+            if (anchorBtn) {
+                let grp = anchorBtn.parentElement;
+                while (grp && grp.parentElement && grp.parentElement !== bar) {
+                    grp = grp.parentElement;
+                }
+                if (grp && grp.parentElement === bar) return grp;
+            }
+
+            // Fallback: last direct child of [data-controls-bar="true"] that holds buttons
+            const kids = bar.children;
+            for (let i = kids.length - 1; i >= 0; i--) {
+                const kid = kids[i];
+                if (kid.querySelector("button")) return kid;
+            }
+        }
+
+        // Embed fallback (player.kick.com)
+        if (activeVideo && activeVideo.isConnected && activeVideo.parentElement) {
+            const fsBtns = activeVideo.parentElement.querySelectorAll('[data-testid="video-player-fullscreen"]');
+            for (let i = 0; i < fsBtns.length; i++) {
+                const b = fsBtns[i];
+                if (b.isConnected && !b.closest("[hidden]") && (b.offsetWidth > 0 || b.offsetHeight > 0) && b.parentElement) {
+                    return b.parentElement;
+                }
+            }
+        }
+        return null;
+    }
+
     // Unified adapter calls
     function isButtonPage() {
-        return IS_TWITCH ? true : (isYouTubeWatchPage() || isYouTubeShortsPage());
+        return IS_PLAYER_OVERLAY ? true : (isYouTubeWatchPage() || isYouTubeShortsPage());
     }
 
     function getMainVideo() {
-        return IS_TWITCH ? getTwitchMainVideo() : getYouTubeMainVideo();
+        if (IS_TWITCH) return getTwitchMainVideo();
+        if (IS_KICK) return getKickMainVideo();
+        return getYouTubeMainVideo();
     }
 
     function findButtonTarget() {
         if (IS_TWITCH) {
             const group = findTwitchRightControlsGroup();
             return group ? { parent: group, mode: "prepend", layout: "twitch" } : null;
+        }
+        if (IS_KICK) {
+            const group = findKickRightControlsGroup();
+            return group ? { parent: group, mode: "prepend", layout: "kick" } : null;
         }
         if (isYouTubeWatchPage()) {
             const seg = findYouTubeWatchAnchor();
@@ -3046,7 +3228,11 @@ html[dark] #fbd-green-dot {
 
     function onVideoPlay() {
         if (isButtonPage() && (!wrapperEl || !wrapperEl.isConnected || wrapperEl.closest("[hidden]"))) {
-            ensureMountedWithRetry(6, 100);
+            if (IS_KICK && activeVideo && activeVideo.isConnected && observedVideoRef) {
+                insertButton();
+            } else {
+                ensureMountedWithRetry(6, 100);
+            }
         }
         if (isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
             lastFrameTime = 0;
@@ -3092,7 +3278,11 @@ html[dark] #fbd-green-dot {
             }
         }
         if (isButtonPage() && (!wrapperEl || !wrapperEl.isConnected || wrapperEl.closest("[hidden]"))) {
-            ensureMountedWithRetry(6, 100);
+            if (IS_KICK && activeVideo && activeVideo.isConnected && observedVideoRef) {
+                insertButton();
+            } else {
+                ensureMountedWithRetry(6, 100);
+            }
         }
         if (isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
             layoutDirty = true;
@@ -3198,24 +3388,62 @@ html[dark] #fbd-green-dot {
     }
 
     function observeVideoRef(video) {
-        if (!IS_TWITCH) return;
-        const ref = video && (video.closest('[data-a-target="video-ref"]') || video.parentElement);
-        if (!ref || ref === observedVideoRef) return;
-        disconnectVideoRefObserver();
-        observedVideoRef = ref;
-        // Shallow direct-child observer on Twitch video-ref (0 mutations during live playback & hover)
-        videoRefObserver = new MutationObserver(() => {
-            if (!isRuntimeActive || videoRefSyncQueued) return;
-            videoRefSyncQueued = true;
-            queueMicrotask(() => {
-                videoRefSyncQueued = false;
-                if (!isRuntimeActive) return;
-                if (!activeVideo || !activeVideo.isConnected || !wrapperEl || !wrapperEl.isConnected) {
-                    ensureMountedWithRetry(8, 120);
-                }
+        if (IS_TWITCH) {
+            const ref = video && (video.closest('[data-a-target="video-ref"]') || video.parentElement);
+            if (!ref || ref === observedVideoRef) return;
+            disconnectVideoRefObserver();
+            observedVideoRef = ref;
+            // Shallow direct-child observer on Twitch video-ref (0 mutations during live playback & hover)
+            videoRefObserver = new MutationObserver(() => {
+                if (!isRuntimeActive || videoRefSyncQueued) return;
+                videoRefSyncQueued = true;
+                queueMicrotask(() => {
+                    videoRefSyncQueued = false;
+                    if (!isRuntimeActive) return;
+                    if (!activeVideo || !activeVideo.isConnected || !wrapperEl || !wrapperEl.isConnected) {
+                        ensureMountedWithRetry(8, 120);
+                    }
+                });
             });
-        });
-        videoRefObserver.observe(ref, { childList: true });
+            videoRefObserver.observe(ref, { childList: true });
+            return;
+        }
+
+        if (IS_KICK) {
+            if (!video || !video.parentElement) return;
+            const bar = findKickControlsBar();
+            const shallowHost =
+                (bar && bar.parentElement) ||
+                video.parentElement.querySelector(".row-start-2 .z-controls, .z-controls.inset-0");
+            const ref = shallowHost || video.parentElement;
+            const useSubtree = !shallowHost;
+            if (!ref || ref === observedVideoRef) return;
+            disconnectVideoRefObserver();
+            observedVideoRef = ref;
+            // Kick dynamically mounts/unmounts [data-controls-bar="true"] inside its bottom .z-controls slot on hover/idle.
+            // Observing the shallow controls slot produces 0 mutations during playback and mounts our button before first paint on hover.
+            videoRefObserver = new MutationObserver(() => {
+                if (!isRuntimeActive || videoRefSyncQueued) return;
+                videoRefSyncQueued = true;
+                queueMicrotask(() => {
+                    videoRefSyncQueued = false;
+                    if (!isRuntimeActive) return;
+                    if (!activeVideo || !activeVideo.isConnected) {
+                        ensureMountedWithRetry(8, 120);
+                        return;
+                    }
+                    if (!wrapperEl || !wrapperEl.isConnected) {
+                        if (observedBar && !observedBar.isConnected) {
+                            disconnectBarObserver();
+                        }
+                        if (insertButton() && useSubtree) {
+                            observeVideoRef(activeVideo);
+                        }
+                    }
+                });
+            });
+            videoRefObserver.observe(ref, useSubtree ? { childList: true, subtree: true } : { childList: true });
+        }
     }
 
     function unbindVideo() {
@@ -3509,7 +3737,7 @@ html[dark] #fbd-green-dot {
             if (activePopupTab === nextTab) return;
             activePopupTab = nextTab;
             updatePopupUI();
-            if (isPopupOpen && popupEl && btnEl) {
+            if (isPopupOpen && popupEl) {
                 positionPopup(popupEl, btnEl);
             }
         }
@@ -3774,7 +4002,7 @@ html[dark] #fbd-green-dot {
 
         const platformHint = document.createElement("div");
         platformHint.className = "fbd-platform-hint";
-        platformHint.textContent = "Disabled platforms unload completely. Re-enable anytime via the userscript menu.";
+        platformHint.textContent = "Disabled platforms unload completely. Re-enable anytime from another active platform.";
 
         platformSection.append(platformHeader, platformList, platformHint);
         panelAdvancedEl.appendChild(platformSection);
@@ -3788,17 +4016,27 @@ html[dark] #fbd-green-dot {
     }
 
     function positionPopup(popup, btn) {
-        const margin = IS_TWITCH ? 10 : 8;
+        const margin = IS_PLAYER_OVERLAY ? 10 : 8;
+        let rect = null;
+        if (btn && btn.isConnected) {
+            const live = btn.getBoundingClientRect();
+            if (live.width > 0 || live.height > 0) {
+                rect = { top: live.top, bottom: live.bottom, left: live.left, width: live.width };
+                popupAnchorRect = rect;
+            }
+        }
+        if (!rect) rect = popupAnchorRect;
+        if (!rect) return;
+
         popup.style.visibility = "hidden";
         popup.style.display = "flex";
 
-        const rect = btn.getBoundingClientRect();
         const popupW = popup.offsetWidth || 248;
         const popupH = popup.offsetHeight || 190;
 
         let top;
-        if (IS_TWITCH) {
-            // Open upward above the Twitch player control bar when space allows
+        if (IS_PLAYER_OVERLAY) {
+            // Open upward above the Twitch/Kick player control bar when space allows
             top = rect.top - popupH - margin;
             if (top < margin && rect.bottom + margin + popupH <= window.innerHeight - margin) {
                 top = rect.bottom + margin;
@@ -3870,12 +4108,13 @@ html[dark] #fbd-green-dot {
         if (popupEl) {
             popupEl.style.display = "none";
         }
+        popupAnchorRect = null;
         if (isPopupOpen) {
             isPopupOpen = false;
             detachPopupDismissListeners();
             updateButtonAppearance();
         }
-        if (btnEl && restoreFocus) {
+        if (btnEl && restoreFocus && btnEl.isConnected) {
             btnEl.focus();
         }
     }
@@ -3967,7 +4206,7 @@ html[dark] #fbd-green-dot {
         btnEl.setAttribute("aria-haspopup", "dialog");
         btnEl.setAttribute("aria-expanded", "false");
 
-        const iconSize = IS_TWITCH ? "18" : "22";
+        const iconSize = IS_TWITCH ? "18" : IS_KICK ? "20" : "22";
         const svgNS = "http://www.w3.org/2000/svg";
         const svg = document.createElementNS(svgNS, "svg");
         svg.setAttribute("viewBox", "0 0 24 24");
@@ -3997,7 +4236,7 @@ html[dark] #fbd-green-dot {
 
         wrapperEl.append(btnEl, tooltipEl);
 
-        if (IS_TWITCH) {
+        if (IS_PLAYER_OVERLAY) {
             btnEl.addEventListener("dblclick", (e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -4005,6 +4244,11 @@ html[dark] #fbd-green-dot {
             btnEl.addEventListener("mousedown", (e) => {
                 e.stopPropagation();
             });
+            if (IS_KICK) {
+                btnEl.addEventListener("pointerdown", (e) => {
+                    e.stopPropagation();
+                });
+            }
         }
 
         btnEl.addEventListener("click", (e) => {
@@ -4039,13 +4283,15 @@ html[dark] #fbd-green-dot {
         const needsButton = isButtonPage();
         const buttonReady = !needsButton || insertButton();
         const videoReady = Boolean(activeVideo);
+        // Kick unmounts [data-controls-bar="true"] until user hover; once activeVideo + controls-slot observer are ready, stop retrying
+        const controlsReady = buttonReady || (IS_KICK && videoReady && Boolean(observedVideoRef));
 
         if (!needsButton && !videoReady) {
             // Non-video pages (YouTube Home/Search/etc.) only need a short retry in case miniplayer mounts
             if (attemptsLeft > 2) attemptsLeft = 2;
         }
 
-        if ((!buttonReady || !videoReady) && attemptsLeft > 0) {
+        if ((!controlsReady || !videoReady) && attemptsLeft > 0) {
             const nextDelay = Math.min(1000, Math.round(delayMs * 1.25));
             mountRetryTimer = setTimeout(() => {
                 ensureMountedWithRetry(attemptsLeft - 1, nextDelay);
@@ -4053,15 +4299,21 @@ html[dark] #fbd-green-dot {
         }
     }
 
-    // Capture-phase media hook (Twitch): zero-CPU detection whenever a Twitch <video> mounts, loads, or restarts
+    // Capture-phase media hook (Twitch & Kick): zero-CPU detection whenever a player <video> mounts, loads, or restarts
     function onCaptureMediaEvent(e) {
-        if (!isRuntimeActive || !IS_TWITCH) return;
+        if (!isRuntimeActive || !IS_PLAYER_OVERLAY) return;
         const target = e.target;
         if (!target || target.tagName !== "VIDEO") return;
-        if (!isTwitchPlayerVideo(target)) return;
+        if (IS_TWITCH ? !isTwitchPlayerVideo(target) : !isKickPlayerVideo(target)) return;
 
-        if (target !== activeVideo || !wrapperEl || !wrapperEl.isConnected) {
+        if (target !== activeVideo) {
             ensureMountedWithRetry(10, 120);
+        } else if (!wrapperEl || !wrapperEl.isConnected) {
+            if (IS_KICK && observedVideoRef) {
+                insertButton();
+            } else {
+                ensureMountedWithRetry(10, 120);
+            }
         }
     }
 
@@ -4101,8 +4353,12 @@ html[dark] #fbd-green-dot {
             return;
         }
         if (isButtonPage() && (!wrapperEl || !wrapperEl.isConnected || wrapperEl.closest("[hidden]"))) {
-            ensureMountedWithRetry(8, 200);
-        } else if (IS_TWITCH && (!activeVideo || !activeVideo.isConnected)) {
+            if (IS_KICK && activeVideo && activeVideo.isConnected && observedVideoRef) {
+                insertButton();
+            } else {
+                ensureMountedWithRetry(8, 200);
+            }
+        } else if (IS_PLAYER_OVERLAY && (!activeVideo || !activeVideo.isConnected)) {
             ensureMountedWithRetry(8, 200);
         }
         if (isEnabled && currentMode === "auto" && activeVideo && !webglFailed && !isContextLost) {
@@ -4144,7 +4400,7 @@ html[dark] #fbd-green-dot {
             window.addEventListener("yt-navigate-finish", onNavigate);
             window.addEventListener("yt-page-data-updated", onNavigate);
             window.addEventListener("yt-player-updated", onNavigate);
-        } else if (IS_TWITCH) {
+        } else if (IS_PLAYER_OVERLAY) {
             document.addEventListener("play", onCaptureMediaEvent, true);
             document.addEventListener("loadeddata", onCaptureMediaEvent, true);
             window.addEventListener("popstate", onNavigate);
@@ -4212,7 +4468,7 @@ html[dark] #fbd-green-dot {
             window.removeEventListener("yt-navigate-finish", onNavigate);
             window.removeEventListener("yt-page-data-updated", onNavigate);
             window.removeEventListener("yt-player-updated", onNavigate);
-        } else if (IS_TWITCH) {
+        } else if (IS_PLAYER_OVERLAY) {
             document.removeEventListener("play", onCaptureMediaEvent, true);
             document.removeEventListener("loadeddata", onCaptureMediaEvent, true);
             window.removeEventListener("popstate", onNavigate);
@@ -4222,38 +4478,7 @@ html[dark] #fbd-green-dot {
         }
     }
 
-    // --- Per-Platform Master Toggle (GM Menu + Popup + Cross-Tab Live Sync) ---
-    function unregisterMenuCommands() {
-        if (typeof GM_unregisterMenuCommand === "function") {
-            for (let i = 0; i < menuCommandIds.length; i++) {
-                try { GM_unregisterMenuCommand(menuCommandIds[i]); } catch { }
-            }
-        }
-        menuCommandIds = [];
-    }
-
-    function refreshMenuCommands() {
-        if (typeof GM_registerMenuCommand !== "function") return;
-        unregisterMenuCommands();
-
-        for (let i = 0; i < PLATFORM_LIST.length; i++) {
-            const p = PLATFORM_LIST[i];
-            const enabled = getPlatformSiteEnabled(p.id);
-            const icon = enabled ? "✓" : "✕";
-            const status = enabled ? "Enabled" : "Disabled";
-            const currentTag = (p.id === PLATFORM) ? " • this tab" : "";
-            const title = `${icon} ${p.label}: ${status}${currentTag}`;
-            try {
-                const id = GM_registerMenuCommand(title, () => {
-                    setPlatformSiteEnabled(p.id, !getPlatformSiteEnabled(p.id));
-                });
-                if (id !== undefined && id !== null) {
-                    menuCommandIds.push(id);
-                }
-            } catch { }
-        }
-    }
-
+    // --- Per-Platform Master Toggle (Popup + Cross-Tab Live Sync) ---
     function applyPlatformSiteState(platformId, enabled) {
         if (platformId === PLATFORM) {
             if (enabled) {
@@ -4262,7 +4487,6 @@ html[dark] #fbd-green-dot {
                 stopRuntime();
             }
         }
-        refreshMenuCommands();
         if (popupEl) updatePopupUI();
     }
 
@@ -4298,14 +4522,12 @@ html[dark] #fbd-green-dot {
 
     function stopAll() {
         stopRuntime();
-        unregisterMenuCommands();
         detachValueChangeListeners();
     }
 
     window.__FBD_STOP__ = stopAll;
 
     attachValueChangeListeners();
-    refreshMenuCommands();
 
     if (getPlatformSiteEnabled(PLATFORM)) {
         startRuntime();

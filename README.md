@@ -17,7 +17,7 @@ Adds Steam, Epic Games, and GOG buttons to game pages on [byxatab.com](https://b
 - **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/byxatab-store-buttons.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/604250-byxatab-store-buttons)
 
 ### Flashbang Defender
-Protects your eyes by automatically detecting and dampening sudden blinding white frames, flares, and flashbang transitions on YouTube and Twitch using real-time 0-frame WebGL2 processing, with per-platform settings and enable/disable toggles.
+Protects your eyes by automatically detecting and dampening sudden blinding white frames, flares, and flashbang transitions on YouTube, Twitch, and Kick using real-time 0-frame WebGL2 processing, with per-platform settings and enable/disable toggles.
 
 - **File:** [`flashbang-defender.user.js`](flashbang-defender.user.js)
 - **Install:** [Direct Install](https://raw.githubusercontent.com/EndzE/userscripts/main/flashbang-defender.user.js) · [Greasy Fork](https://greasyfork.org/en/scripts/606437-flashbang-defender)
